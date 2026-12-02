@@ -17,7 +17,6 @@ import type { CarvingOptions, CatalogNode } from "../../types/recovery";
 import { sanitizeDisplayText } from "../../utils/sanitizeDisplayText";
 import { translate, translateError, translateStatus } from "../../i18n/translations";
 import {
-  areAllExtensionsSelected,
   getExtensionSelectionUpdates,
   getMinimumSizeKb,
 } from "../../utils/filterSelection";
@@ -63,7 +62,6 @@ export const RecoveryPage: React.FC = () => {
     if (activeStep === 3) setCatalogStepVisited(true);
   }, [activeStep]);
   const searchActive = Boolean(recovery.searchQuery.trim());
-  const allExtensionsSelected = areAllExtensionsSelected(recovery.availableExtensions, recovery.extensions);
   const visibleRoots = searchActive && !recovery.searchingCatalog && recovery.searchResult
     ? recovery.searchResult.results
     : recovery.catalog?.roots;
@@ -252,11 +250,10 @@ export const RecoveryPage: React.FC = () => {
               <DropdownCheckbox label={t("fileTypes")} placeholder={t("allFileTypes")}
                 options={recovery.availableExtensions.map((extension) => ({ value: extension, label: extension }))}
                 value={recovery.extensions} disabled={recovery.busy}
+                groupLabel={t("fileTypes")} selectAll selectAllLabel={t("allTypes")}
+                clearLabel={t("clearSelection")}
                 onChange={(values) => getExtensionSelectionUpdates(recovery.availableExtensions, values).forEach(({ extension, checked }) =>
                   recovery.setExtensionSelected(extension, checked))} />
-              <Button className="brand-button--ghost" variant="ghost" size="md" disabled={recovery.busy || !recovery.availableExtensions.length}
-                onClick={() => recovery.availableExtensions.forEach((extension) =>
-                  recovery.setExtensionSelected(extension, !allExtensionsSelected))}>{t("allTypes")}</Button>
             </FilterSection>
             <FilterSection>
               <DropdownCheckbox label={t("minimumSize")} placeholder={t("anySize")} value={[String(recovery.minimumSizeKb)]}

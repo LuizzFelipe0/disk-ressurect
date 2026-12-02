@@ -290,6 +290,39 @@ describe("RecoveryPage audit details", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Filtros" })).toBeNull());
   });
 
+  it("uses the controlled Belagio selection for all and clear actions", () => {
+    const previousAvailable = recovery.availableExtensions;
+    const previousSelected = recovery.extensions;
+    recovery.availableExtensions = [".jpg", ".png"] as never;
+    recovery.extensions = [] as never;
+    recovery.setExtensionSelected.mockClear();
+
+    try {
+      const view = renderRecoveryPage();
+      goToCatalog();
+      fireEvent.click(screen.getByRole("button", { name: "Filtros" }));
+      fireEvent.click(screen.getByRole("button", { name: /Tipos de arquivo/ }));
+      fireEvent.click(screen.getByRole("checkbox", { name: /Todos os tipos/ }));
+      expect(recovery.setExtensionSelected).toHaveBeenCalledWith(".jpg", true);
+      expect(recovery.setExtensionSelected).toHaveBeenCalledWith(".png", true);
+
+      view.unmount();
+      recovery.extensions = [".jpg", ".png"] as never;
+      recovery.setExtensionSelected.mockClear();
+      renderRecoveryPage();
+      goToCatalog();
+      fireEvent.click(screen.getByRole("button", { name: "Filtros" }));
+      fireEvent.click(screen.getByRole("button", { name: /Tipos de arquivo/ }));
+      fireEvent.click(within(screen.getByRole("group", { name: "Tipos de arquivo" }))
+        .getByRole("button", { name: /Limpar/ }));
+      expect(recovery.setExtensionSelected).toHaveBeenCalledWith(".jpg", false);
+      expect(recovery.setExtensionSelected).toHaveBeenCalledWith(".png", false);
+    } finally {
+      recovery.availableExtensions = previousAvailable;
+      recovery.extensions = previousSelected;
+    }
+  });
+
   it("keeps the catalog tree mounted once filters open or change", async () => {
     const originalRoots = recovery.catalog.roots;
     const originalAvailableExtensions = recovery.availableExtensions;
