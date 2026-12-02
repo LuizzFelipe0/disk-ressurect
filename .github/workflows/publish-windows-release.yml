@@ -1,0 +1,119 @@
+name: Publish Reviewed Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: Successful Windows candidate workflow run ID from main
+        required: true
+        type: string
+      release_tag:
+        description: Existing, reviewed tag pointing to the candidate source revision
+        required: true
+        type: string
+      confirm_publication:
+        description: Publishing attaches the exact previously reviewed candidate artifacts
+        required: true
+        type: choice
+        options:
+          - DO NOT PUBLISH
+          - PUBLISH WINDOWS v0.3.0
+        default: DO NOT PUBLISH
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.confirm_publication == 'PUBLISH WINDOWS v0.3.0' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out the approved tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag }}
+          fetch-depth: 0
+
+      - name: Validate candidate run and tag identity
+        id: candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ($env:CANDIDATE_RUN_ID -notmatch '^\d+$') { throw "Candidate run ID must be numeric." }
+          if ($env:RELEASE_TAG -cne "v0.3.0") { throw "Only the approved v0.3.0 release tag is accepted." }
+          $workflow = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/windows-release.yml" | ConvertFrom-Json
+          $candidateRun = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:CANDIDATE_RUN_ID" | ConvertFrom-Json
+          if ($candidateRun.workflow_id -ne $workflow.id) { throw "Run does not belong to the Windows candidate workflow." }
+          if ($candidateRun.event -ne "workflow_dispatch") { throw "Release candidates must be dispatched manually from main." }
+          if ($candidateRun.status -ne "completed" -or $candidateRun.conclusion -ne "success") { throw "Candidate workflow did not complete successfully." }
+          if ($candidateRun.head_branch -ne "main") { throw "Candidate must be built from main." }
+          if ($null -eq $candidateRun.head_repository -or $candidateRun.head_repository.full_name -ne $env:GITHUB_REPOSITORY) { throw "Candidate must come from this repository." }
+          $tagCommit = (git rev-parse "refs/tags/$env:RELEASE_TAG^{commit}").Trim()
+          if ($tagCommit -ne $candidateRun.head_sha) { throw "Release tag does not point to the candidate source commit." }
+          "candidate_run_id=$env:CANDIDATE_RUN_ID" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download the reviewed candidate artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-v0.3.0-candidate-${{ inputs.candidate_run_id }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: release-files
+
+      - name: Verify candidate provenance and checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:CANDIDATE_RUN_ID" | ConvertFrom-Json
+          $provenancePath = "release-files/candidate-provenance.json"
+          $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json
+          if ($provenance.package_version -ne "0.3.0") { throw "Candidate package version is not 0.3.0." }
+          if ($provenance.source_revision -ne $run.head_sha) { throw "Provenance source revision does not match the candidate run." }
+          if ($provenance.source_revision -ne (git rev-parse HEAD).Trim()) { throw "Candidate source revision does not match the checked-out release tag." }
+          if ($provenance.workflow_run_id -ne $env:CANDIDATE_RUN_ID) { throw "Provenance run ID does not match the selected candidate run." }
+          if ($provenance.belagio_revision -ne "8e11f7180c61bf03641a15869b69b2156e5b6b23") { throw "Candidate was not built with the approved stable Belagio revision." }
+          $expectedNames = @(
+            "DiskRessurect-0.3.0-win-x64-Setup.exe",
+            "DiskRessurect-0.3.0-win-x64-portable.zip",
+            "SHA256SUMS.txt",
+            "candidate-provenance.json",
+            "RELEASE_NOTES_v0.3.0.md"
+          )
+          $actualNames = @(Get-ChildItem -LiteralPath release-files -File | ForEach-Object Name | Sort-Object)
+          if (Compare-Object ($expectedNames | Sort-Object) $actualNames) { throw "Candidate artifact contents do not match the expected Windows release files." }
+          $manifest = Get-Content -LiteralPath "release-files/SHA256SUMS.txt"
+          if ($manifest.Count -ne 2) { throw "Checksum manifest must contain exactly the installer and portable package." }
+          $verifiedNames = @()
+          foreach ($line in $manifest) {
+            $parts = $line -split '\s{2,}', 2
+            if ($parts.Count -ne 2 -or $parts[1] -notin @($expectedNames[0], $expectedNames[1])) { throw "Malformed or unexpected checksum entry: $line" }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path release-files $parts[1])).Hash
+            if ($actualHash -cne $parts[0]) { throw "SHA-256 mismatch for $($parts[1])." }
+            $verifiedNames += $parts[1]
+          }
+          if (@($verifiedNames | Sort-Object -Unique).Count -ne 2) { throw "Checksum manifest does not cover both Windows packages exactly once." }
+
+      - name: Publish the exact verified Windows artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release create $env:RELEASE_TAG `
+            release-files/DiskRessurect-0.3.0-win-x64-Setup.exe `
+            release-files/DiskRessurect-0.3.0-win-x64-portable.zip `
+            release-files/SHA256SUMS.txt `
+            release-files/candidate-provenance.json `
+            --verify-tag `
+            --title "Disk-Ressurect $env:RELEASE_TAG" `
+            --notes-file release-files/RELEASE_NOTES_v0.3.0.md
