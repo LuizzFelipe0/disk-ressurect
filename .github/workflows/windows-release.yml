@@ -1,18 +1,16 @@
-name: Cross-platform Release
+name: Windows Release Candidate
 
 on:
-  push:
-    tags:
-      - "v*"
   pull_request:
     branches:
       - development
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: windows-candidate-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,7 +24,7 @@ jobs:
         with:
           path: projects/disk-ressurect
 
-      - name: Check out belagio-styles-lib
+      - name: Check out stable Belagio library
         uses: actions/checkout@v6
         with:
           repository: LuizzFelipe0/belagio-styles-lib
@@ -81,118 +79,50 @@ jobs:
         run: npm run package:win
         working-directory: projects/disk-ressurect/frontend
 
-      - name: Create portable package and checksums
+      - name: Create portable package, checksums and provenance
         shell: pwsh
         run: |
           $version = (Get-Content projects/disk-ressurect/frontend/package.json -Raw | ConvertFrom-Json).version
-          $expectedTag = "^v$([regex]::Escape($version))(-.+)?$"
-          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_NAME -notmatch $expectedTag) { throw "Release tag must match package version $version (for example v$version or v$version-test)." }
+          if ($version -ne "0.3.0") { throw "Expected release candidate version 0.3.0, found $version." }
           $portablePath = "projects/disk-ressurect/dist/DiskRessurect-$version-win-x64-portable.zip"
           $installerPath = "projects/disk-ressurect/dist/DiskRessurect-$version-win-x64-Setup.exe"
-          $appExecutable = "projects/disk-ressurect/dist/win-unpacked/Disk-Ressurect.exe"
-          if (-not (Test-Path $installerPath)) { throw "Installer was not generated: $installerPath" }
-          if (-not (Test-Path $appExecutable)) { throw "Portable application was not generated: $appExecutable" }
-          Compress-Archive -Path "projects/disk-ressurect/dist/win-unpacked/*" -DestinationPath $portablePath -CompressionLevel Optimal
+          $appDirectory = "projects/disk-ressurect/dist/win-unpacked"
+          $appExecutable = Join-Path $appDirectory "Disk-Ressurect.exe"
+          $appResources = Join-Path $appDirectory "resources"
+          if (-not (Test-Path -LiteralPath $installerPath)) { throw "Installer was not generated: $installerPath" }
+          if (-not (Test-Path -LiteralPath $appExecutable)) { throw "Portable application was not generated: $appExecutable" }
+          foreach ($required in @("LICENSE", "THIRD_PARTY_NOTICES")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $appResources $required))) { throw "Packaged resource is missing: $required" }
+          }
+          $backendExecutable = Join-Path $appResources "backend/backend_orchestrator.exe"
+          if (-not (Test-Path -LiteralPath $backendExecutable)) { throw "Bundled backend was not generated: $backendExecutable" }
+          $forbidden = Get-ChildItem -LiteralPath $appDirectory -Recurse -Force | Where-Object { $_.FullName -match 'DiskRessurectLab|phase6-current-source-candidate|tools[\\/]phase6' }
+          if ($forbidden) { throw "Development or laboratory content found in the package: $($forbidden.FullName -join ', ')" }
+          Compress-Archive -Path (Join-Path $appDirectory '*') -DestinationPath $portablePath -CompressionLevel Optimal
           $assets = @($installerPath, $portablePath)
           $hashes = $assets | ForEach-Object {
             $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $_
             "$($hash.Hash)  $([System.IO.Path]::GetFileName($_))"
           }
           Set-Content -LiteralPath projects/disk-ressurect/dist/SHA256SUMS.txt -Value $hashes -Encoding ascii
+          $provenance = [ordered]@{
+            package_version = $version
+            source_revision = $env:GITHUB_SHA
+            source_ref = $env:GITHUB_REF
+            workflow_run_id = $env:GITHUB_RUN_ID
+            belagio_revision = "8e11f7180c61bf03641a15869b69b2156e5b6b23"
+          }
+          $provenance | ConvertTo-Json | Set-Content -LiteralPath projects/disk-ressurect/dist/candidate-provenance.json -Encoding utf8
+          $candidateDirectory = "projects/disk-ressurect/dist/release-candidate"
+          New-Item -ItemType Directory -Path $candidateDirectory -Force | Out-Null
+          foreach ($candidateFile in @($installerPath, $portablePath, "projects/disk-ressurect/dist/SHA256SUMS.txt", "projects/disk-ressurect/dist/candidate-provenance.json", "projects/disk-ressurect/RELEASE_NOTES_v0.3.0.md")) {
+            Copy-Item -LiteralPath $candidateFile -Destination $candidateDirectory
+          }
 
-      - name: Upload release files
+      - name: Upload Windows candidate for review
         uses: actions/upload-artifact@v7
         with:
-          name: windows-release-files
-          path: |
-            projects/disk-ressurect/dist/DiskRessurect-*-win-x64-Setup.exe
-            projects/disk-ressurect/dist/DiskRessurect-*-win-x64-portable.zip
-            projects/disk-ressurect/dist/SHA256SUMS.txt
+          name: windows-v0.3.0-candidate-${{ github.run_id }}
+          path: projects/disk-ressurect/dist/release-candidate/*
           if-no-files-found: error
-          retention-days: 1
-
-  build_linux:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v6
-        with:
-          path: projects/disk-ressurect
-
-      - name: Check out belagio-styles-lib
-        uses: actions/checkout@v6
-        with:
-          repository: LuizzFelipe0/belagio-styles-lib
-          ref: 8e11f7180c61bf03641a15869b69b2156e5b6b23
-          path: projects/belagio-solutions/belagio-styles-lib
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: projects/disk-ressurect/frontend/package-lock.json
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Build Linux packages
-        run: bash packaging/linux/build.sh
-        working-directory: projects/disk-ressurect
-
-      - name: Upload Linux release files
-        uses: actions/upload-artifact@v7
-        with:
-          name: linux-release-files
-          path: |
-            projects/disk-ressurect/dist/DiskRessurect-*-linux-x86_64.AppImage
-            projects/disk-ressurect/dist/DiskRessurect-*-linux-amd64.deb
-            projects/disk-ressurect/dist/SHA256SUMS-linux-x64.txt
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    if: github.event_name == 'push'
-    needs: [build, build_linux]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download release files
-        uses: actions/download-artifact@v8
-        with:
-          name: windows-release-files
-          path: release-files
-
-      - name: Download Linux release files
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-release-files
-          path: release-files
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          name: Disk Ressurect ${{ github.ref_name }}
-          body: |
-            Disk-Ressurect ${{ github.ref_name }} for Windows and Linux x64.
-
-            - **Setup EXE** installs Disk Ressurect.
-            - **Portable ZIP** contains the one-folder app; extract it and run `Disk-Ressurect.exe`.
-            - **SHA256SUMS.txt** verifies the Windows downloads.
-
-            Linux packages are experimental; physical-disk validation on Linux is still pending.
-            - **AppImage** runs as a portable Linux application.
-            - **Debian package (.deb)** installs the Linux application.
-            - **SHA256SUMS-linux-x64.txt** verifies the Linux downloads.
-
-            Disk access requires administrator permission on Windows or PolicyKit authorization on Linux. Windows executables are unsigned, so Windows may show a SmartScreen publisher warning.
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          fail_on_unmatched_files: true
-          files: release-files/*
+          retention-days: 30

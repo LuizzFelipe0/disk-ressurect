@@ -152,26 +152,22 @@ npm run dev
 
 ## Downloads
 
-Pushing a version tag such as `v0.2.0` runs the release workflow. It builds Windows and Linux x64 packages in parallel and publishes the resulting files together in one GitHub Release:
+For v0.3.0, the Windows candidate is built from `main` through the manual candidate workflow. Review the exact source revision, installer, portable package and SHA-256 manifest before creating the approved version tag. Pushing a tag does not publish a release. After the tag points to the reviewed candidate commit, an owner must manually run the Windows publication workflow and select the reviewed candidate run; it publishes those same artifacts without rebuilding them. Linux packages are deferred until Linux runtime validation is available. Linux source and build infrastructure remain in the repository.
 
 * `DiskRessurect-<version>-win-x64-Setup.exe` installs the Windows app.
 * `DiskRessurect-<version>-win-x64-portable.zip` contains the one-folder Windows app for users who prefer not to install it.
 * `SHA256SUMS.txt` contains checksums for the Windows downloads.
-* `DiskRessurect-<version>-linux-x86_64.AppImage` is a portable Linux x64 package.
-* `DiskRessurect-<version>-linux-amd64.deb` installs the Linux x64 app on Debian-based distributions.
-* `SHA256SUMS-linux-x64.txt` contains checksums for the Linux downloads.
-
-Download the packages from the [GitHub Releases page](https://github.com/LuizzFelipe0/disk-ressurect/releases). Tags containing a prerelease suffix, such as `v0.2.0-test`, are published as prereleases. To build the same files locally on Windows, run `packaging/windows/build.ps1` from PowerShell; to build Linux packages locally, run `bash packaging/linux/build.sh` on Linux x64. The release executables are unsigned, so Windows may show a SmartScreen publisher warning.
+Download the Windows packages from the [GitHub Releases page](https://github.com/LuizzFelipe0/disk-ressurect/releases). To build Windows packages locally, run `packaging/windows/build.ps1` from PowerShell. Linux packages can still be built with `bash packaging/linux/build.sh` on Linux x64, but they are not part of v0.3.0 and runtime validation remains pending. The release executables are unsigned, so Windows may show a SmartScreen publisher warning.
 
 ## Linux packages (experimental)
 
-Linux builds currently target x64 AppImage and Debian packages. The version-tag release workflow builds these packages automatically and attaches them to the same GitHub Release as the Windows downloads. To build locally on a Linux x64 machine, place the `disk-ressurect` and `belagio-styles-lib` checkouts in the sibling layout expected by `frontend/package.json`, then run:
+Linux builds currently target x64 AppImage and Debian packages. The Linux build workflow and local packaging script remain available, but Linux packages are deferred from v0.3.0 until runtime verification is completed. The workflow uploads build artifacts for inspection; it does not publish a release. To build locally on a Linux x64 machine, place the `disk-ressurect` and `belagio-styles-lib` checkouts in the sibling layout expected by `frontend/package.json`, then run:
 
 ```bash
 bash packaging/linux/build.sh
 ```
 
-The script builds the shared PyInstaller backend, runs backend and frontend tests, builds the Electron app, creates both packages and writes `SHA256SUMS-linux-x64.txt` under `dist/`. The release workflow checks out `belagio-styles-lib` from its `development` branch and publishes the packages automatically. Keep that library branch current with the UI API used here before expecting the workflow to pass. The AppImage is configured with electron-builder's static runtime toolset `1.0.3`; its launcher can add `--no-sandbox` only when user namespaces are unavailable. Debian packages declare `policykit-1`; AppImage users need `pkexec` and an active PolicyKit authentication agent for physical-disk access. Launch the desktop app as the normal user; only the Python recovery service requests elevated access, and recovered files and scan-cache files are returned to the authorizing user. These Linux packages are experimental until they are tested on physical Linux systems and disposable recovery media.
+The script builds the shared PyInstaller backend, runs backend and frontend tests, builds the Electron app, creates both packages and writes `SHA256SUMS-linux-x64.txt` under `dist/`. CI checks out the stable Belagio revision `8e11f7180c61bf03641a15869b69b2156e5b6b23`. The AppImage is configured with electron-builder's static runtime toolset `1.0.3`; its launcher can add `--no-sandbox` only when user namespaces are unavailable. Debian packages declare `policykit-1`; AppImage users need `pkexec` and an active PolicyKit authentication agent for physical-disk access. Launch the desktop app as the normal user; only the Python recovery service requests elevated access, and recovered files and scan-cache files are returned to the authorizing user. Linux packages remain experimental until runtime behavior is validated.
 
 ## How to Use
 
@@ -194,3 +190,7 @@ Pop-Location
 ```
 
 The seven platform-gated skips in the Windows suite are intentional: `test_deep_scan_repository.py::test_cache_reader_rejects_symlinks_instead_of_reading_their_targets` exercises Linux `O_NOFOLLOW`; five tests in `test_linux_user_ownership.py` exercise Linux ownership calls, `openat` protections and directory descriptors; and `test_recovery_output_writer.py::test_output_parent_symlinks_are_rejected_before_creating_descendants` exercises Linux symlink protections. Run the suite on Linux to execute those cases. `test_architecture_boundaries.py` uses the Python AST to keep feature modules on the allowed file layout, block imports from infrastructure, and detect feature-module cycles.
+
+## License
+
+Disk-Ressurect is proprietary software distributed free of charge. Official development and maintenance are controlled by the project owner; support and updates are voluntary. Redistribution and modification rights are governed by the [LICENSE](LICENSE) file. Third-party components remain subject to their own licenses and notices in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Public repository viewing and GitHub forking remain subject to GitHub’s Terms of Service.
