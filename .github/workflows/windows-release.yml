@@ -1,9 +1,6 @@
-name: Windows Release Candidate
+name: Windows v0.3.0 Release Candidate
 
 on:
-  pull_request:
-    branches:
-      - development
   workflow_dispatch:
 
 permissions:

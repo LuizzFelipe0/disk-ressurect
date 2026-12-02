@@ -1732,3 +1732,7 @@ The stable library declares React, React DOM and React Native as peer dependenci
 Pillow 13.0.0 is listed only in backend/requirements-test.txt for tests and is not included in the application runtime. electron-builder 26.18.0 and its TypeScript, Vite and test tooling are build-time dependencies and are not included in the installed application. NSIS packaging code can be embedded in the Windows installer; the final installer still requires artifact-level notice inspection.
 
 The Linux package declares GTK, notification, NSS, XSS, Xtst, xdg-utils, AT-SPI, UUID, Secret Service and PolicyKit as operating-system dependencies. They are not bundled by this project and remain subject to the licenses provided by each Linux distribution.
+
+## Development integration after v0.3.0 (not a published package)
+
+The frontend integration branch builds Belagio Styles Lib from immutable source revision ef1df21893a5e16c050a46262ccf09956658368f. Its proprietary LICENSE names Luiz Felipe Canário Costa and Gabriel João Carius Cantú as copyright holders and explicitly identifies Disk-Ressurect among authorized products. This replaces the v0.3.0 Belagio implementation only in development builds; the v0.3.0 release and the historical grant above remain unchanged. The library's THIRD_PARTY_NOTICES describes React peer dependencies and the runtime Google Fonts request. Review the exact packaged components and notices when preparing a future release.

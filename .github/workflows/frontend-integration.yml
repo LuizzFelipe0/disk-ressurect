@@ -1,0 +1,45 @@
+name: Frontend Integration
+
+on:
+  pull_request:
+    branches:
+      - development
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: windows-latest
+    steps:
+      - name: Check out Disk-Ressurect
+        uses: actions/checkout@v6
+        with:
+          path: projects/disk-ressurect
+
+      - name: Check out Belagio
+        uses: actions/checkout@v6
+        with:
+          repository: LuizzFelipe0/belagio-styles-lib
+          ref: ef1df21893a5e16c050a46262ccf09956658368f
+          path: projects/belagio-solutions/belagio-styles-lib
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: projects/disk-ressurect/frontend/package-lock.json
+
+      - name: Build Belagio
+        working-directory: projects/belagio-solutions/belagio-styles-lib
+        run: |
+          npm ci
+          npm run build
+
+      - name: Test and build frontend
+        working-directory: projects/disk-ressurect/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
