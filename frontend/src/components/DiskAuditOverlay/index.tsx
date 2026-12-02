@@ -1,6 +1,6 @@
 import React from "react";
 import { Dialog } from "belagio-styles-lib";
-import { AuditDialogShell } from "./style";
+import { auditDialogStyles } from "./style";
 
 interface DiskAuditOverlayProps {
   id: string;
@@ -17,15 +17,16 @@ export const DiskAuditOverlay: React.FC<DiskAuditOverlayProps> = ({
   onClose,
   children,
 }) => (
-  <AuditDialogShell
+  <Dialog
     id={id}
-    onMouseDown={(event) => {
-      const dialog = event.currentTarget.querySelector('[role="dialog"]');
-      if (event.target === dialog?.parentElement) onClose();
-    }}
+    open
+    title={title}
+    closeLabel={closeLabel}
+    closeButtonColor="#1B1B18"
+    closeOnBackdropClick
+    onClose={onClose}
+    styles={auditDialogStyles}
   >
-    <Dialog open title={title} closeLabel={closeLabel} closeButtonColor="#1B1B18" className="disk-audit-dialog" onClose={onClose}>
-      {children}
-    </Dialog>
-  </AuditDialogShell>
+    {children}
+  </Dialog>
 );
