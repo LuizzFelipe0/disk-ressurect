@@ -1,6 +1,6 @@
 {
   "name": "disk-ressurect-desktop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "homepage": "https://github.com/LuizzFelipe0/disk-ressurect",
   "private": true,
   "type": "commonjs",
@@ -54,7 +54,9 @@
     "files": [
       "dist/**/*",
       "disk-ressurect.ico",
-      "package.json"
+      "package.json",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES"
     ],
     "win": {
       "target": [
@@ -71,6 +73,14 @@
         {
           "from": "disk-ressurect.ico",
           "to": "disk-ressurect.ico"
+        },
+        {
+          "from": "LICENSE",
+          "to": "LICENSE"
+        },
+        {
+          "from": "THIRD_PARTY_NOTICES",
+          "to": "THIRD_PARTY_NOTICES"
         }
       ]
     },
@@ -92,6 +102,14 @@
         {
           "from": "packaging/linux/icons/512x512.png",
           "to": "disk-ressurect-logo.png"
+        },
+        {
+          "from": "LICENSE",
+          "to": "LICENSE"
+        },
+        {
+          "from": "THIRD_PARTY_NOTICES",
+          "to": "THIRD_PARTY_NOTICES"
         }
       ]
     },
@@ -117,5 +135,6 @@
       "createDesktopShortcut": true,
       "shortcutName": "Disk-Ressurect"
     }
-  }
+  },
+  "license": "SEE LICENSE IN LICENSE"
 }

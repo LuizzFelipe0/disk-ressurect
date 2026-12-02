@@ -22,13 +22,6 @@ export const HomeContent = styled.section`
   @media (max-width: 720px) { padding: 20px 16px; }
 `;
 
-export const HomeEyebrow = styled.p`
-  margin: 0 0 10px;
-  color: ${brandColors.revive};
-  font-size: 11px;
-  font-weight: 750;
-  letter-spacing: .14em;
-`;
 
 export const WelcomeTitle = styled.h1`
   margin: 0 0 8px;
@@ -47,9 +40,20 @@ export const WelcomeBody = styled.p`
 
 export const SourceGrid = styled.div`
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
-  @media (max-width: 680px) { grid-template-columns: 1fr; }
+`;
+
+export const SourceOption = styled.div`
+  position: relative;
+  min-width: 0;
+`;
+
+export const SourceInfo = styled.span`
+  position: absolute;
+  top: 18px;
+  right: 18px;
+  z-index: 1;
 `;
 
 export const SourceCard = styled(Link)`
@@ -58,7 +62,7 @@ export const SourceCard = styled(Link)`
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  padding: 22px;
+  padding: 22px 54px 22px 22px;
   border: 1px solid ${brandColors.border};
   border-radius: 7px;
   background: #fff;
@@ -86,13 +90,6 @@ export const SourceIcon = styled.span`
 export const SourceTitle = styled.strong`
   margin-bottom: 7px;
   font-size: 15px;
-`;
-
-export const SourceDescription = styled.span`
-  margin-bottom: 18px;
-  color: ${brandColors.textSecondary};
-  font-size: 12px;
-  line-height: 1.5;
 `;
 
 export const ReadOnlyNotice = styled.p`
