@@ -36,4 +36,17 @@ describe("DiskAuditOverlay", () => {
     fireEvent.mouseDown(backdrop);
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it("returns keyboard focus to the audit trigger after closing", () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const view = render(<DiskAuditOverlay id="audit-dialog" title="Disk audit details"
+      closeLabel="Close" onClose={vi.fn()}><p>Audit results</p></DiskAuditOverlay>);
+
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    view.unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
 });

@@ -47,7 +47,8 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
   const [errorDismissed, setErrorDismissed] = React.useState(false);
   React.useEffect(() => setErrorDismissed(false), [error]);
   const percent = getProgressPercent(progress);
-  const hasProgress = Boolean(progress?.total);
+  const hasProgress = Boolean(progress && Number.isFinite(progress.completed)
+    && Number.isFinite(progress.total) && progress.total > 0);
 
   return (
     <Card size="sm" variant="flat" aria-label={t("recoveryStatus")}>
@@ -59,13 +60,16 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
               {progress!.completed.toLocaleString(language)}/{progress!.total.toLocaleString(language)} · {percent}%
             </ProgressDetails>
           )}
+          {!hasProgress && <ProgressDetails>{t("noProgress")}</ProgressDetails>}
         </StatusMessage>
 
         <Progress
           label={t("progress")}
           value={percent}
+          indeterminate={Boolean(progress) && !hasProgress}
+          showValue={hasProgress}
           fillColor="#B6F23C"
-          formatValue={(value) => hasProgress ? `${value}%` : t("noProgress")}
+          formatValue={(value) => `${value}%`}
           style={progressStyle}
         />
 

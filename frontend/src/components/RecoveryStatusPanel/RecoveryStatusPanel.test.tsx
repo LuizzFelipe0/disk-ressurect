@@ -42,6 +42,14 @@ describe("RecoveryStatusPanel", () => {
     expect(onRetryScan).toHaveBeenCalledTimes(1);
   });
 
+  it("does not announce zero completion when the total is unknown", () => {
+    render(<RecoveryStatusPanel {...defaults} progress={{ ...defaults.progress, total: 0 }} />);
+    const progress = screen.getByRole("progressbar", { name: "Recovery progress" });
+    expect(progress.getAttribute("aria-valuenow")).toBeNull();
+    expect(progress.getAttribute("aria-valuetext")).toBeNull();
+    expect(screen.getByText("No active progress")).toBeTruthy();
+  });
+
   it("shows access, error, and backend notices with their actions", () => {
     const onRequestDiskAccess = vi.fn();
     render(<RecoveryStatusPanel
