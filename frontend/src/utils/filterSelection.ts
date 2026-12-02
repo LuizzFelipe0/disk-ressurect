@@ -11,8 +11,4 @@ export const getExtensionSelectionUpdates = (
   checked: selectedExtensions.includes(extension),
 }));
 
-export const areAllExtensionsSelected = (availableExtensions: string[], selectedExtensions: string[]) =>
-  availableExtensions.length > 0
-  && availableExtensions.every((extension) => selectedExtensions.includes(extension));
-
 export const getMinimumSizeKb = (selectedValues: string[]) => Number(selectedValues.at(-1) ?? 0);
