@@ -67,7 +67,7 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
           label={t("progress")}
           value={percent}
           indeterminate={Boolean(progress) && !hasProgress}
-          showValue={hasProgress}
+          showValue={false}
           fillColor="#B6F23C"
           formatValue={(value) => `${value}%`}
           style={progressStyle}

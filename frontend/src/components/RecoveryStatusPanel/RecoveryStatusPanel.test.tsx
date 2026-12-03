@@ -36,7 +36,8 @@ describe("RecoveryStatusPanel", () => {
     const progress = screen.getByRole("progressbar", { name: "Recovery progress" });
     expect(progress.getAttribute("aria-valuenow")).toBe("25");
     expect(progress.getAttribute("aria-valuetext")).toBe("25%");
-    expect(progress.querySelector("span")?.textContent).toBe("25%");
+    expect(screen.getByRole("status").textContent).toContain("25/100");
+    expect(progress.querySelector("span")).toBeNull();
     expect((progress.firstElementChild as HTMLElement).style.height).toBe("3rem");
     fireEvent.click(screen.getByRole("button", { name: "Retry scan" }));
     expect(onRetryScan).toHaveBeenCalledTimes(1);
