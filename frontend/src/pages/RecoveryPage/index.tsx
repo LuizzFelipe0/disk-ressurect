@@ -213,7 +213,9 @@ export const RecoveryPage: React.FC = () => {
           || recycleBinRecovery || usnJournalEvidence || ntfsLogFileEvidence)}
         auditTriggerRef={auditTriggerRef}
         onToggleFolder={toggleCatalogFolder} onPreviewFile={previewCatalogFile}
-        onOpenAudit={() => setAuditOpen(true)} onStepChange={setActiveStep} />
+        onOpenAudit={() => setAuditOpen(true)} onStepChange={setActiveStep}
+        onRunExpandedDiscovery={(authorized) => void recovery.runExpandedDiscovery(authorized)}
+        onCancelAdvanced={() => void recovery.cancelAdvancedOperation()} />
 
       {activeStep === 4 && <RecoveryStep recovery={recovery} language={language} t={t}
         onBack={() => setActiveStep(3)} />}
@@ -393,6 +395,28 @@ export const RecoveryPage: React.FC = () => {
             })}
           </ValidationNotice>
           <p>{t("pngReconstructionIntegrityNotice")}</p>
+        </section>}
+        {contentCarving?.pngPayloadFragmentReconstruction && <section
+          aria-label={t("pngPayloadReconstructionHeading")}>
+          <h3>{t("pngPayloadReconstructionHeading")}</h3>
+          <ValidationNotice role="status" $inconclusive={
+            contentCarving.pngPayloadFragmentReconstruction.classification
+              !== "unique_structural_hypothesis_in_scope"
+              || contentCarving.pngPayloadFragmentReconstruction.stopReason !== "search_exhausted"
+          }>
+            {t("pngPayloadReconstructionSummary", {
+              classification: contentCarving.pngPayloadFragmentReconstruction.classification,
+              hypotheses: contentCarving.pngPayloadFragmentReconstruction.structuralHypotheses,
+              added: contentCarving.pngPayloadFragmentReconstruction.catalogCandidatesAdded,
+              cuts: contentCarving.pngPayloadFragmentReconstruction.cutsConsidered,
+              continuations: contentCarving.pngPayloadFragmentReconstruction.continuationOffsetsConsidered,
+              combinations: contentCarving.pngPayloadFragmentReconstruction.combinationsEvaluated,
+              bytes: contentCarving.pngPayloadFragmentReconstruction.bytesRead.toLocaleString(language),
+              seconds: contentCarving.pngPayloadFragmentReconstruction.elapsedSeconds.toFixed(2),
+              stop: contentCarving.pngPayloadFragmentReconstruction.stopReason,
+            })}
+          </ValidationNotice>
+          <p>{t("pngPayloadIntegrityNotice")}</p>
         </section>}
         {recycleBinRecovery && <section aria-label={t("recycleBinRecoveryHeading")}>
           <h3>{t("recycleBinRecoveryHeading")}</h3>

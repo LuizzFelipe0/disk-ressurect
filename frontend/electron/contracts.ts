@@ -27,6 +27,36 @@ export interface CarvingOptions {
   enablePngFragmentReconstruction?: boolean;
 }
 
+export interface ExpandedDiscoveryResult {
+  status: "complete" | "stopped";
+  stopReason: string;
+  sourceIdentity: string;
+  volumeStart: number;
+  volumeEnd: number;
+  allocationEvidence: string;
+  tiers: Record<string, Record<string, number | string | boolean>>;
+  candidates: Array<{
+    offset: number; extension: string; sizeBytes: number; sha256: string;
+    allocationStatuses: string[]; structuralStatus: string; historicalAttribution: string;
+  }>;
+  sourceReadBytes: number; requestedSourceBytes: number; sourceReadOperations: number;
+  uniqueSourceBytes: number; scanBytes: number;
+  candidateValidationBytes: number; peakCandidateBufferBytes: number;
+  pendingRangeBytes: number; elapsedSeconds: number;
+}
+
+export interface PartialExportResult {
+  status: string; reason: string; outputPath?: string | null;
+  declaredSizeBytes: number; availableBytes: number; unavailableBytes: number;
+  uncertainBytes: number; missingIntervals: Array<{
+    logicalStart: number; sourceOffset: number; length: number; reason: string;
+  }>;
+  requestedSourceBytes: number; returnedSourceBytes: number;
+  uniquePhysicalCoverageBytes: number; readOperations: number;
+  retainedBytesEstimate: number; outputBytes: number; elapsedSeconds: number;
+  stopReason: string; completeOriginal: false; originalIntegrity: "unknown";
+}
+
 export interface FragmentReconstructionEvidence {
   strategy: "aligned_complete_idat_chunks";
   signatureOffset: number;
@@ -73,6 +103,34 @@ export interface PNGFragmentReconstructionSummary {
     seconds: number;
     retainedBytes: number;
   };
+}
+
+export interface PNGPayloadFragmentReconstructionSummary {
+  enabled: boolean;
+  strategy: "single_cluster_aligned_idat_payload_cut";
+  status: "complete" | "stopped" | "not_run";
+  classification: string;
+  stopReason: string;
+  signaturesSeen: number;
+  signaturesExamined?: number;
+  cutsConsidered: number;
+  continuationOffsetsConsidered: number;
+  combinationsEvaluated: number;
+  candidateEvaluations: number;
+  constraintRejections: number;
+  structuralRejections: number;
+  structuralHypotheses: number;
+  catalogCandidatesAdded: number;
+  pendingCombinations: number | null;
+  bytesRead: number;
+  uniqueBytesRead: number;
+  readOperations: number;
+  elapsedSeconds: number;
+  retainedBytesEstimate: number;
+  retainedMemoryDefinition: string;
+  integrity: "unknown_without_independent_original_hash";
+  searchScope?: string;
+  limits?: Record<string, number>;
 }
 
 export interface CatalogNode {
@@ -128,6 +186,7 @@ export interface ContentCarvingSummary {
   formatsAttempted?: string[];
   validationScope?: string;
   pngFragmentReconstruction?: PNGFragmentReconstructionSummary;
+  pngPayloadFragmentReconstruction?: PNGPayloadFragmentReconstructionSummary;
   continuation?: {
     passes: number;
     stopReason: string;
@@ -295,6 +354,8 @@ export interface DesktopApi {
     forceFreshValidation?: boolean,
     operationId?: string,
   ): Promise<CatalogInfo>;
+  expandedDiscovery(volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult>;
+  exportPartial(nodeId: string, outputDirectory: string, operationId?: string): Promise<PartialExportResult>;
   cancelOperation(operationId: string): Promise<{ accepted: boolean }>;
   searchCatalog(query: string): Promise<CatalogSearchResult>;
   listSupportedFileTypes(): Promise<string[]>;

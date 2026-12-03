@@ -41,7 +41,23 @@ describe("application translations", () => {
       expect(translate(language, "forceFreshValidation")).toBeTruthy();
       expect(translate(language, "enablePngFragmentReconstruction")).toBeTruthy();
       expect(translate(language, "pngFragmentReconstructionInfo")).toBeTruthy();
+      expect(translate(language, "advancedDiscoveryRunning")).toBeTruthy();
+      expect(translate(language, "partialExportRunning")).toBeTruthy();
+      expect(translate(language, "expandedDiscoveryCompleted")).toBeTruthy();
+      expect(translate(language, "partialExportCompleted")).toBeTruthy();
       expect(translate(language, "trustedRangeIncomplete", { reason: "range_collection_truncated" })).toContain("range_collection_truncated");
+    }
+  });
+
+  it("localizes advanced operation status and validation messages", () => {
+    const languages = ["pt-BR", "en-US", "es-ES", "fr-FR", "zh-CN"] as const;
+    for (const language of languages) {
+      expect(translateStatus("Expanded discovery completed; review its evidence summary.", language))
+        .toBe(translate(language, "expandedDiscoveryCompleted"));
+      expect(translateStatus("Partial export completed; original integrity remains unknown.", language))
+        .toBe(translate(language, "partialExportCompleted"));
+      expect(translateError("Explicit authorization is required to examine unknown-allocation ranges.", language))
+        .toBe(translate(language, "expandedDiscoveryConsentError"));
     }
   });
 

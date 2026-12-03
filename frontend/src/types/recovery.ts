@@ -3,6 +3,7 @@ export type {
   ContentCarvingSummary,
   FragmentReconstructionEvidence,
   PNGFragmentReconstructionSummary,
+  PNGPayloadFragmentReconstructionSummary,
   BackendRuntimeStatus,
   CatalogInfo,
   CatalogNode,
@@ -11,6 +12,8 @@ export type {
   DiskInfo,
   ProgressInfo,
   PrivilegeStatus,
+  ExpandedDiscoveryResult,
+  PartialExportResult,
   RecoveryResult,
   VolumeInfo,
 } from "../../electron/contracts";

@@ -349,6 +349,8 @@ app.whenReady().then(async () => {
   ipcMain.handle("recovery:list-disks", () => backend.request("list_disks", {}));
   ipcMain.handle("recovery:list-partitions", (_event, payload) => backend.request("list_partitions", payload));
   ipcMain.handle("recovery:scan-catalog", (_event, payload) => backend.request("scan_catalog", payload));
+  ipcMain.handle("recovery:expanded-discovery", (_event, payload) => backend.request("expanded_discovery", payload));
+  ipcMain.handle("recovery:partial-export", (_event, payload) => backend.request("partial_export", payload));
   ipcMain.handle("recovery:cancel-operation", (_event, payload) =>
     backend.request("cancel_operation", payload));
   ipcMain.handle("recovery:search-catalog", (_event, payload) => backend.request("search_catalog", payload));

@@ -22,12 +22,16 @@ interface CatalogStepProps extends RecoveryStepProps {
   onOpenAudit: () => void;
   auditTriggerRef: React.RefObject<HTMLSpanElement | null>;
   onStepChange: (step: WorkflowStep) => void;
+  onRunExpandedDiscovery: (authorized: boolean) => void;
+  onCancelAdvanced: () => void;
 }
 
 export const CatalogStep: React.FC<CatalogStepProps> = ({
   recovery, language, t, visited, activeStep, searchActive, visibleRoots, catalogSummary,
   auditAvailable, onToggleFolder, onPreviewFile, onOpenAudit, auditTriggerRef, onStepChange,
+  onRunExpandedDiscovery, onCancelAdvanced,
 }) => {
+  const [authorizeUnknownAllocation, setAuthorizeUnknownAllocation] = React.useState(false);
   if (!visited) return null;
 
   return <div hidden={activeStep !== 3}>
@@ -83,6 +87,49 @@ export const CatalogStep: React.FC<CatalogStepProps> = ({
         </PreviewBody>
       </Card>
     </PreviewPane></BrowserFrame>
+    {recovery.catalog && <Card size="sm" variant="flat" hasHeader title={t("advancedDiscoveryTitle")}>
+      <p>{t("advancedDiscoveryWarning")}</p>
+      <label><input type="checkbox" checked={authorizeUnknownAllocation} disabled={recovery.busy}
+        onChange={(event) => setAuthorizeUnknownAllocation(event.target.checked)} />
+        {t("authorizeUnknownAllocation")}</label>
+      <Button className="brand-button--ghost" variant="ghost" size="md"
+        disabled={recovery.busy || !authorizeUnknownAllocation || recovery.expandedDiscoveryResult !== null}
+        onClick={() => onRunExpandedDiscovery(authorizeUnknownAllocation)}>
+        {t("runExpandedDiscovery")}</Button>
+      {recovery.advancedOperationKind === "discovery" && <p role="status">{t("advancedDiscoveryRunning")}</p>}
+      {recovery.advancedOperationKind === "discovery" && <Button
+        className="brand-button--ghost" variant="ghost" size="md" onClick={onCancelAdvanced}>
+        {t("cancelAdvanced")}</Button>}
+      {recovery.expandedDiscoveryResult && <section aria-live="polite">
+        <p>{t("advancedDiscoverySourceScope", {
+          source: recovery.expandedDiscoveryResult.sourceIdentity,
+          start: recovery.expandedDiscoveryResult.volumeStart.toLocaleString(language),
+          end: recovery.expandedDiscoveryResult.volumeEnd.toLocaleString(language),
+        })}</p>
+        <p>{t("advancedDiscoverySummary", {
+          status: recovery.expandedDiscoveryResult.status,
+          candidates: recovery.expandedDiscoveryResult.candidates.length,
+          scanned: recovery.expandedDiscoveryResult.scanBytes.toLocaleString(language),
+          read: recovery.expandedDiscoveryResult.sourceReadBytes.toLocaleString(language),
+          pending: recovery.expandedDiscoveryResult.pendingRangeBytes.toLocaleString(language),
+          seconds: recovery.expandedDiscoveryResult.elapsedSeconds.toFixed(2),
+          stop: recovery.expandedDiscoveryResult.stopReason,
+        })}</p>
+        <p>{t("advancedCandidateWarning")}</p>
+        <ul>{Object.entries(recovery.expandedDiscoveryResult.tiers).map(([tier, values]) => <li key={tier}>
+          {t("advancedDiscoveryTier", {
+            tier,
+            eligible: Number(values.eligibleBytes ?? 0).toLocaleString(language),
+            scanned: Number(values.scannedBytes ?? 0).toLocaleString(language),
+            pending: Number(values.pendingBytes ?? 0).toLocaleString(language),
+            stop: String(values.stopReason ?? "unknown"),
+          })}
+        </li>)}</ul>
+        <ul>{recovery.expandedDiscoveryResult.candidates.map((candidate) => <li key={`${candidate.offset}:${candidate.sha256}`}>
+          {candidate.extension} · {candidate.sizeBytes.toLocaleString(language)} bytes · {candidate.allocationStatuses.join(", ")} · {candidate.historicalAttribution}
+        </li>)}</ul>
+      </section>}
+    </Card>}
     <StepActions>
       <Button className="brand-button--ghost" variant="ghost" size="md" disabled={recovery.busy}
         onClick={() => onStepChange(2)}>← {t("back")}</Button>

@@ -12,6 +12,12 @@ const api: DesktopApi = {
       ...(carvingOptions ? { carvingOptions } : {}),
     },
   ),
+  expandedDiscovery: (volumeId, authorizeUnknownAllocation, operationId) => ipcRenderer.invoke(
+    "recovery:expanded-discovery", { volumeId, authorizeUnknownAllocation, operationId },
+  ),
+  exportPartial: (nodeId, outputDirectory, operationId) => ipcRenderer.invoke(
+    "recovery:partial-export", { nodeId, outputDirectory, operationId },
+  ),
   cancelOperation: (operationId) => ipcRenderer.invoke(
     "recovery:cancel-operation", { operationId },
   ),

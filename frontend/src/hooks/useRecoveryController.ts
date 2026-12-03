@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { recoveryService } from "../services/recoveryService";
-import type { CarvingOptions, RecoveryResult } from "../types/recovery";
+import type { CarvingOptions, ExpandedDiscoveryResult, PartialExportResult, RecoveryResult } from "../types/recovery";
 import { useCatalogSelection } from "./useCatalogSelection";
 import { useCatalogBrowser } from "./useCatalogBrowser";
 import { useRecoveryOperationState } from "./useRecoveryOperationState";
@@ -31,11 +31,17 @@ export function useRecoveryController() {
   const activeCatalogOperationId = useRef<string | null>(null);
   const [catalogBuildActive, setCatalogBuildActive] = useState(false);
   const [catalogCancellationRequested, setCatalogCancellationRequested] = useState(false);
+  const [expandedDiscoveryResult, setExpandedDiscoveryResult] = useState<ExpandedDiscoveryResult | null>(null);
+  const [partialExportResult, setPartialExportResult] = useState<PartialExportResult | null>(null);
+  const [advancedOperationKind, setAdvancedOperationKind] = useState<"discovery" | "partial" | null>(null);
+  const activeAdvancedOperationId = useRef<string | null>(null);
 
   const clearCatalog = useCallback(() => {
     clearBrowser();
     selection.clearSelection();
     setRecoveryResult(null);
+    setExpandedDiscoveryResult(null);
+    setPartialExportResult(null);
   }, [clearBrowser, selection.clearSelection]);
 
   const source = useRecoverySource(clearCatalog, operation);
@@ -121,6 +127,83 @@ export function useRecoveryController() {
     }
   }, [setError, setStatus]);
 
+  const runExpandedDiscovery = useCallback(async (authorizeUnknownAllocation: boolean) => {
+    if (!source.selectedVolumeId || !catalog || recoveryCommandInFlight.current) return false;
+    if (!authorizeUnknownAllocation) {
+      setError("Explicit authorization is required to examine unknown-allocation ranges.");
+      return false;
+    }
+    recoveryCommandInFlight.current = true;
+    setBusy(true); setError(""); setProgress(null); setExpandedDiscoveryResult(null);
+    setAdvancedOperationKind("discovery");
+    setStatus("Examining a bounded unknown-allocation range; current files may be present.");
+    if (!await ensureAdministrator()) {
+      recoveryCommandInFlight.current = false; setBusy(false); return false;
+    }
+    const operationId = beginOperation();
+    activeAdvancedOperationId.current = operationId;
+    try {
+      const result = await recoveryService.expandedDiscovery(
+        source.selectedVolumeId, true, operationId,
+      );
+      setExpandedDiscoveryResult(result);
+      setStatus("Expanded discovery completed; review its evidence summary.");
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setStatus("Expanded discovery failed.");
+      return false;
+    } finally {
+      activeAdvancedOperationId.current = null;
+      setAdvancedOperationKind(null);
+      finishOperation(operationId); setBusy(false); recoveryCommandInFlight.current = false;
+    }
+  }, [source.selectedVolumeId, catalog, ensureAdministrator, beginOperation, finishOperation,
+    setBusy, setError, setProgress, setStatus]);
+
+  const exportPartial = useCallback(async () => {
+    if (selection.selectedIds.size !== 1 || !outputDirectory.trim() || recoveryCommandInFlight.current) {
+      setError("Select exactly one file and choose a safe destination for partial export.");
+      return false;
+    }
+    recoveryCommandInFlight.current = true;
+    setBusy(true); setError(""); setProgress(null); setPartialExportResult(null);
+    setAdvancedOperationKind("partial");
+    setStatus("Exporting readable NTFS extents; original integrity remains unknown.");
+    if (!await ensureAdministrator()) {
+      recoveryCommandInFlight.current = false; setBusy(false); return false;
+    }
+    const operationId = beginOperation();
+    activeAdvancedOperationId.current = operationId;
+    try {
+      const [nodeId] = [...selection.selectedIds];
+      const result = await recoveryService.exportPartial(nodeId, outputDirectory, operationId);
+      setPartialExportResult(result);
+      setStatus("Partial export completed; original integrity remains unknown.");
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setStatus("Partial export failed.");
+      return false;
+    } finally {
+      activeAdvancedOperationId.current = null;
+      setAdvancedOperationKind(null);
+      finishOperation(operationId); setBusy(false); recoveryCommandInFlight.current = false;
+    }
+  }, [selection.selectedIds, outputDirectory, ensureAdministrator, beginOperation, finishOperation,
+    setBusy, setError, setProgress, setStatus]);
+
+  const cancelAdvancedOperation = useCallback(async () => {
+    const operationId = activeAdvancedOperationId.current;
+    if (!operationId) return false;
+    try {
+      return (await recoveryService.cancelOperation(operationId)).accepted;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      return false;
+    }
+  }, [setError]);
+
   const chooseOutputDirectory = useCallback(async () => {
     try {
       const directory = await recoveryService.chooseOutputDirectory();
@@ -197,5 +280,8 @@ export function useRecoveryController() {
     findPartitions: source.findPartitions, selectVolume: source.selectVolume, buildCatalog,
     chooseOutputDirectory, recover, setExtensionSelected, setMinimumSizeKb, setOutputDirectory,
     ensureAdministrator, backendSessionGeneration, cancelCatalogBuild,
+    expandedDiscoveryResult, partialExportResult, advancedOperationKind,
+    runExpandedDiscovery, exportPartial,
+    cancelAdvancedOperation,
   };
 }

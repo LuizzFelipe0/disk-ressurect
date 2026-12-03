@@ -9,6 +9,8 @@ import type {
   PrivilegeStatus,
   RecoveryOptions,
   RecoveryResult,
+  ExpandedDiscoveryResult,
+  PartialExportResult,
   VolumeInfo,
 } from "../types/recovery";
 
@@ -29,6 +31,10 @@ export const recoveryService = {
   ): Promise<CatalogInfo> => getApi().scanCatalog(
     volumeId, includeOrphaned, carvingOptions, forceFreshValidation, operationId,
   ),
+  expandedDiscovery: (volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult> =>
+    getApi().expandedDiscovery(volumeId, authorizeUnknownAllocation, operationId),
+  exportPartial: (nodeId: string, outputDirectory: string, operationId?: string): Promise<PartialExportResult> =>
+    getApi().exportPartial(nodeId, outputDirectory, operationId),
   cancelOperation: (operationId: string): Promise<{ accepted: boolean }> =>
     getApi().cancelOperation(operationId),
   searchCatalog: (query: string): Promise<CatalogSearchResult> => getApi().searchCatalog(query),

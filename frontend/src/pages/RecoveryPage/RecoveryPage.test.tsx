@@ -14,6 +14,12 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
     catalogBuildActive: false,
     catalogCancellationRequested: false,
     cancelCatalogBuild: vi.fn(),
+    cancelAdvancedOperation: vi.fn(),
+    runExpandedDiscovery: vi.fn(),
+    exportPartial: vi.fn(),
+    advancedOperationKind: "" as "" | "discovery" | "partial",
+    expandedDiscoveryResult: null as import("../../types/recovery").ExpandedDiscoveryResult | null,
+    partialExportResult: null as import("../../types/recovery").PartialExportResult | null,
     error: "",
     status: "Catalog ready",
     progress: null,
@@ -95,6 +101,33 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
             bytesReadPerPass: 8388608, bytesRead: 33554432, candidateBytes: 2097152,
             secondsPerPass: 2, seconds: 8, retainedBytes: 16777216,
           },
+        },
+        pngPayloadFragmentReconstruction: {
+          enabled: true,
+          strategy: "single_cluster_aligned_idat_payload_cut",
+          status: "complete",
+          classification: "unique_structural_hypothesis_in_scope",
+          stopReason: "search_exhausted",
+          signaturesSeen: 2,
+          signaturesExamined: 2,
+          cutsConsidered: 6,
+          continuationOffsetsConsidered: 12,
+          combinationsEvaluated: 12,
+          candidateEvaluations: 1,
+          constraintRejections: 11,
+          structuralRejections: 0,
+          structuralHypotheses: 1,
+          catalogCandidatesAdded: 1,
+          pendingCombinations: 0,
+          bytesRead: 4096,
+          uniqueBytesRead: 4096,
+          readOperations: 4,
+          elapsedSeconds: 0.1,
+          retainedBytesEstimate: 1024,
+          retainedMemoryDefinition: "Synthetic estimate, not RSS",
+          integrity: "unknown_without_independent_original_hash",
+          searchScope: "single payload cut",
+          limits: { combinations: 256 },
         },
       },
       lowConfidenceCarving: {
@@ -530,6 +563,65 @@ describe("RecoveryPage audit details", () => {
     expect(screen.queryByRole("heading", { name: /parcial.*PNG/i })).toBeNull();
   });
 
+  it("requires explicit unknown-allocation consent before expanded discovery", () => {
+    recovery.runExpandedDiscovery = vi.fn();
+    recovery.advancedOperationKind = "discovery";
+    renderRecoveryPage();
+    goToCatalog();
+    expect(screen.getByText(/descoberta expandida está em execução/).getAttribute("role")).toBe("status");
+    const run = screen.getByRole("button", { name: "Executar descoberta limitada" });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", {
+      name: "Entendo que a busca pode examinar dados de arquivos atuais.",
+    }));
+    fireEvent.click(run);
+    expect(recovery.runExpandedDiscovery).toHaveBeenCalledWith(true);
+    recovery.advancedOperationKind = "";
+  });
+
+  it("keeps an incomplete expanded search and its candidates explicitly uncertain", () => {
+    recovery.expandedDiscoveryResult = {
+      status: "stopped", stopReason: "candidate_budget", sourceIdentity: "synthetic-source",
+      volumeStart: 4096, volumeEnd: 8192, allocationEvidence: "unavailable_or_invalid",
+      tiers: { unknown_allocation: {
+        eligibleBytes: 100, scannedBytes: 10, pendingBytes: 90, stopReason: "candidate_budget",
+      } },
+      candidates: [{ offset: 4100, extension: ".png", sizeBytes: 32, sha256: "a".repeat(64),
+        allocationStatuses: ["unknown_allocation"], structuralStatus: "format_structure_valid",
+        historicalAttribution: "unverified" }],
+      sourceReadBytes: 20, requestedSourceBytes: 20, sourceReadOperations: 2,
+      uniqueSourceBytes: 20, scanBytes: 10, candidateValidationBytes: 32,
+      peakCandidateBufferBytes: 32, pendingRangeBytes: 90, elapsedSeconds: 0.1,
+    };
+    renderRecoveryPage();
+    goToCatalog();
+    expect(screen.getByText(/Busca stopped; 1 candidatos estruturais/)).toBeTruthy();
+    expect(screen.getByText(/não comprova exclusão, origem histórica ou integridade original/)).toBeTruthy();
+    expect(screen.getByText(/Origem verificada synthetic-source/)).toBeTruthy();
+    recovery.expandedDiscoveryResult = null;
+  });
+
+  it("shows partial export as uncertain and distinct from complete recovery", () => {
+    recovery.selectedIds = new Set(["selected-file"]);
+    recovery.advancedOperationKind = "partial";
+    recovery.partialExportResult = {
+      status: "partial_exported", availableBytes: 4096, unavailableBytes: 4096,
+      stopReason: "partial_content_with_unavailable_ranges", outputPath: "C:\\safe\\file.partial.zip",
+      reason: "", declaredSizeBytes: 8192, uncertainBytes: 4096, missingIntervals: [],
+      requestedSourceBytes: 4096, returnedSourceBytes: 4096, uniquePhysicalCoverageBytes: 4096,
+      readOperations: 2, retainedBytesEstimate: 128, outputBytes: 8192, elapsedSeconds: 0.01,
+      completeOriginal: false, originalIntegrity: "unknown",
+    };
+    renderRecoveryPage();
+    fireEvent.click(screen.getByRole("button", { name: "5 Recuperação" }));
+    expect(screen.getByText(/Lendo as extensões selecionadas/).getAttribute("role")).toBe("status");
+    expect(screen.getByText(/A origem histórica dos bytes legíveis é incerta/)).toBeTruthy();
+    expect(screen.getByText(/4.096 bytes legíveis; 4.096 indisponíveis/)).toBeTruthy();
+    recovery.selectedIds = new Set();
+    recovery.partialExportResult = null;
+    recovery.advancedOperationKind = "";
+  });
+
   it("keeps audit results out of Found Files until the report overlay is opened and restores trigger focus", async () => {
     renderRecoveryPage();
     goToCatalog();
@@ -554,6 +646,9 @@ describe("RecoveryPage audit details", () => {
     expect(within(dialog).getByRole("heading", { name: "Resumo da reconstrução PNG" })).toBeTruthy();
     expect(within(dialog).getByText(/Assinaturas examinadas: 2\/2/)).toBeTruthy();
     expect(within(dialog).getByText(/validação estrutural não comprova/)).toBeTruthy();
+    expect(within(dialog).getByRole("heading", { name: "Reconstrução do conteúdo IDAT PNG" })).toBeTruthy();
+    expect(within(dialog).getByText(/Busca unique_structural_hypothesis_in_scope; 1 hipóteses estruturais/)).toBeTruthy();
+    expect(within(dialog).getByText(/continua sem confirmação de que seja o arquivo original/)).toBeTruthy();
     expect(within(dialog).getByText(/Candidatos encontrados por carving de baixa confiança/)).toBeTruthy();
     expect(within(dialog).getByRole("heading", { name: "Recuperação pela Lixeira do Windows" })).toBeTruthy();
     expect(within(dialog).getByText(/1 atalho\(s\) de recuperação adicionado/)).toBeTruthy();
