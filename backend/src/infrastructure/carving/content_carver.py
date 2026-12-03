@@ -6,7 +6,6 @@ import hashlib
 import json
 from dataclasses import dataclass
 from typing import Callable, Iterable
-import zlib
 
 from modules.deep_scan.entities import CarvedCandidateReference, CarvingCheckpoint
 from infrastructure.formats.additional import (
@@ -20,10 +19,10 @@ from infrastructure.formats.additional import (
 )
 from infrastructure.formats.primary import (
     jpeg_header_status,
-    png_decoded_size,
     valid_jpeg,
     valid_pdf,
 )
+from infrastructure.formats.png_stream import PNGStreamValidator
 
 
 @dataclass(frozen=True)
@@ -982,126 +981,12 @@ class RawContentCarver:
         return None, bytes_read, None
 
     def _read_png(self, offset, range_end, byte_budget):
-        content = bytearray()
-        cursor = offset
-        bytes_read = 0
-        limit_reason = None
-
-        def read_exact(size):
-            nonlocal cursor, bytes_read, limit_reason
-            if (size < 0 or len(content) + size > self.max_file_bytes
-                    or bytes_read + size > byte_budget or cursor + size > range_end):
-                if size >= 0 and bytes_read + size > byte_budget:
-                    limit_reason = "candidate_budget"
-                elif size >= 0 and len(content) + size > self.max_file_bytes:
-                    limit_reason = "file_size"
-                return None
-            data = bytes(self._read_candidate_source(cursor, size))
-            if len(data) != size:
-                raise OSError(
-                    f"Short PNG candidate read at {cursor:#x}: {len(data)} of {size} bytes"
-                )
-            content.extend(data)
-            cursor += size
-            bytes_read += size
-            return data
-
-        signature = read_exact(8)
-        if signature != b"\x89PNG\r\n\x1a\n":
-            return None, bytes_read, limit_reason
-        seen_ihdr = seen_idat = seen_iend = False
-        seen_plte = False
-        idat_ended = False
-        png_decompressor = None
-        expected_decoded_size = None
-        decoded_size = 0
-        while not seen_iend:
-            header = read_exact(8)
-            if header is None:
-                return None, bytes_read, limit_reason
-            length = int.from_bytes(header[:4], "big")
-            chunk_type = header[4:]
-            if length > self.max_file_bytes:
-                return None, bytes_read, "file_size"
-            if (len(chunk_type) != 4 or not all(
-                    65 <= value <= 90 or 97 <= value <= 122 for value in chunk_type)
-                    or not 65 <= chunk_type[2] <= 90):
-                return None, bytes_read, limit_reason
-            if not seen_ihdr:
-                if chunk_type != b"IHDR" or length != 13:
-                    return None, bytes_read, limit_reason
-            elif chunk_type == b"IHDR":
-                return None, bytes_read, limit_reason
-            if chunk_type == b"PLTE":
-                if (seen_plte or seen_idat or length == 0 or length > 768 or length % 3
-                        or (seen_ihdr and color_type == 3
-                            and length // 3 > (1 << bit_depth))):
-                    return None, bytes_read, limit_reason
-                seen_plte = True
-            if chunk_type == b"IDAT":
-                if not seen_ihdr or (color_type == 3 and not seen_plte):
-                    return None, bytes_read, limit_reason
-                if idat_ended:
-                    return None, bytes_read, limit_reason
-                seen_idat = True
-            elif seen_idat and chunk_type != b"IEND":
-                idat_ended = True
-            if chunk_type[:1].isupper() and chunk_type not in (b"IHDR", b"PLTE", b"IDAT", b"IEND"):
-                return None, bytes_read, limit_reason
-            payload_and_crc = read_exact(length + 4)
-            if payload_and_crc is None:
-                return None, bytes_read, limit_reason
-            payload, expected_crc_bytes = payload_and_crc[:-4], payload_and_crc[-4:]
-            expected_crc = int.from_bytes(expected_crc_bytes, "big")
-            actual_crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
-            if actual_crc != expected_crc:
-                return None, bytes_read, limit_reason
-            if chunk_type == b"IHDR":
-                width = int.from_bytes(payload[:4], "big")
-                height = int.from_bytes(payload[4:8], "big")
-                bit_depth, color_type, compression, filtering, interlace = payload[8:13]
-                legal_depths = {
-                    0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8),
-                    4: (8, 16), 6: (8, 16),
-                }
-                if (width == 0 or height == 0 or color_type not in legal_depths
-                        or bit_depth not in legal_depths[color_type]
-                        or compression != 0 or filtering != 0 or interlace not in (0, 1)):
-                    return None, bytes_read, limit_reason
-                if color_type in (0, 4) and seen_plte:
-                    return None, bytes_read, limit_reason
-                expected_decoded_size = png_decoded_size(
-                    width, height, bit_depth, color_type, interlace,
-                )
-                if expected_decoded_size > self.max_decoded_png_bytes:
-                    return None, bytes_read, "decoded_data"
-                png_decompressor = zlib.decompressobj()
-                seen_ihdr = True
-            elif chunk_type == b"IDAT":
-                try:
-                    decoded = png_decompressor.decompress(
-                        payload, expected_decoded_size - decoded_size + 1,
-                    )
-                except zlib.error:
-                    return None, bytes_read, limit_reason
-                decoded_size += len(decoded)
-                if (decoded_size > expected_decoded_size
-                        or png_decompressor.unconsumed_tail or png_decompressor.unused_data):
-                    return None, bytes_read, limit_reason
-            elif chunk_type == b"IEND":
-                if length != 0 or not seen_idat:
-                    return None, bytes_read, limit_reason
-                try:
-                    decoded_size += len(png_decompressor.flush(
-                        expected_decoded_size - decoded_size + 1,
-                    ))
-                except zlib.error:
-                    return None, bytes_read, limit_reason
-                if (decoded_size != expected_decoded_size or not png_decompressor.eof
-                        or png_decompressor.unused_data or png_decompressor.unconsumed_tail):
-                    return None, bytes_read, limit_reason
-                seen_iend = True
-        return bytes(content), bytes_read, limit_reason
+        result = PNGStreamValidator(
+            self._read_candidate_source,
+            max_file_bytes=self.max_file_bytes,
+            max_decoded_png_bytes=self.max_decoded_png_bytes,
+        ).read_candidate(offset, range_end, byte_budget)
+        return result.data, result.bytes_read, result.stop_reason
 
     def _read_pdf(self, offset, range_end, byte_budget):
         content = bytearray()

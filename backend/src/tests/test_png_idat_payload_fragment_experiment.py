@@ -6,375 +6,39 @@ is kept outside the search object and is consulted only after each search.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import os
 import random
 import struct
 import sys
+import tempfile
 import time
 import unittest
 import zlib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.carving.png_idat_fragment_reconstructor import PNGIDATFragmentReconstructor
-from test_png_idat_fragment_reconstructor import MemoryDisk, _unique_read_bytes
+from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
+    PNGIDATPayloadFragmentReconstructor,
+    PNGIDATPayloadSearchLimits as Limits,
+)
+from infrastructure.recovery.png_fragment_content_reader import PNGFragmentContentReferenceReader
+from infrastructure.disk.output_safety import OutputSafetyGuard
+from modules.catalog.entities import CatalogNode, RecoveryCatalog, RecoveryCatalogSnapshot
+from modules.recovery.entities import ContentReadError, RecoveryCandidate, RecoveryEvidence
+from modules.storage.entities import StorageSource
+from test_png_idat_fragment_reconstructor import MemoryDisk
 from test_png_progressive_reconstruction_experiment import _parts_png
+from helpers import make_recovery_workflow
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
 CLUSTER = 4096
-
-
-@dataclass(frozen=True)
-class Limits:
-    combinations: int = 256
-    bytes_read: int = 32 * 1024 * 1024
-    candidate_bytes: int = 2 * 1024 * 1024
-    seconds: float = 8.0
-    retained_bytes: int = 16 * 1024 * 1024
-    read_operations: int = 4096
-    decoded_bytes: int = 4 * 1024 * 1024
-    max_cut_distance: int = 4 * CLUSTER
-    max_signatures: int = 4
-    max_cut_offsets: int = 256
-    max_continuation_offsets: int = 4096
-    max_eligible_ranges: int = 512
-
-
-@dataclass(frozen=True)
-class Hypothesis:
-    data: bytes
-    signature_offset: int
-    cut_offset: int
-    continuation_offset: int
-    source_ranges: tuple[tuple[int, int], tuple[int, int]]
-    validation: str = "existing_raw_content_carver_png_validator"
-
-
-@dataclass(frozen=True)
-class SearchResult:
-    hypotheses: tuple[Hypothesis, ...]
-    cuts_considered: int
-    continuation_offsets_considered: int
-    combinations: int
-    candidate_evaluations: int
-    constraint_rejections: int
-    structural_rejections: int
-    pending_combinations: int | None
-    bytes_read: int
-    unique_bytes_read: int
-    read_operations: int
-    elapsed_seconds: float
-    retained_bytes_estimate: int
-    stop_reason: str
-    classification: str
-
-
-class _BudgetStop(Exception):
-    def __init__(self, reason):
-        self.reason = reason
-
-
-class _CandidateRejected(Exception):
-    """A proposed physical mapping violates this candidate's range constraints."""
-
-
-class _VirtualSplitSource:
-    """Present [signature, cut) followed by [continuation, eligible-end)."""
-
-    def __init__(self, owner, signature, cut, continuation, prefix_range,
-                 continuation_range, *, logical_limit, started):
-        self.owner = owner
-        self.signature = signature
-        self.cut = cut
-        self.continuation = continuation
-        self.prefix_range = prefix_range
-        self.continuation_range = continuation_range
-        self.prefix_length = cut - signature
-        self.logical_limit = logical_limit
-        self.started = started
-
-    def read_at(self, offset, size):
-        owner = self.owner
-        if owner.source.identity != owner.source_identity:
-            raise _BudgetStop("source_identity_changed")
-        if owner.clock() - self.started >= owner.limits.seconds:
-            raise _BudgetStop("time_limit")
-        if offset < 0 or size < 0 or offset + size > self.logical_limit:
-            raise _CandidateRejected("virtual PNG read outside candidate bounds")
-        if owner.bytes_read + size > owner.limits.bytes_read:
-            raise _BudgetStop("byte_limit")
-        if owner.read_operations + 1 > owner.limits.read_operations:
-            raise _BudgetStop("read_operation_limit")
-        chunks = []
-        cursor, remaining = offset, size
-        while remaining:
-            if owner.read_operations + 1 > owner.limits.read_operations:
-                raise _BudgetStop("read_operation_limit")
-            if owner.clock() - self.started >= owner.limits.seconds:
-                raise _BudgetStop("time_limit")
-            if cursor < self.prefix_length:
-                amount = min(remaining, self.prefix_length - cursor)
-                physical = self.signature + cursor
-                low, high = self.prefix_range
-                if physical < low or physical + amount > high:
-                    raise _CandidateRejected("PNG prefix escaped its eligible source range")
-            else:
-                tail_offset = cursor - self.prefix_length
-                amount = remaining
-                physical = self.continuation + tail_offset
-                low, high = self.continuation_range
-                if physical < low or physical + amount > high:
-                    raise _CandidateRejected("PNG continuation escaped its eligible source range")
-                # A physically earlier continuation is allowed, but it may not
-                # alias bytes from the surviving prefix extent.
-                if physical < self.cut and self.signature < physical + amount:
-                    raise _CandidateRejected("PNG fragments overlap physically")
-            if owner.source.identity != owner.source_identity:
-                raise _BudgetStop("source_identity_changed")
-            if owner.cancelled():
-                raise _BudgetStop("cancelled")
-            owner.bytes_read += amount
-            owner.read_operations += 1
-            owner.read_log.append((physical, amount))
-            data = bytes(owner.source.read_at(physical, amount))
-            if len(data) != amount:
-                raise OSError("short synthetic PNG source read")
-            chunks.append(data)
-            cursor += amount
-            remaining -= amount
-        return b"".join(chunks)
-
-
-class PNGIDATPayloadFragmentExperiment:
-    """Enumerate bounded cluster cuts and tails, then reuse the PNG validator."""
-
-    def __init__(self, source, *, source_identity, volume_start, volume_end,
-                 cluster_size, limits=Limits(), monotonic=time.monotonic,
-                 cancelled=lambda: False):
-        if (volume_start < 0 or volume_end <= volume_start or cluster_size <= 0):
-            raise ValueError("invalid synthetic volume geometry")
-        self.source = source
-        self.source_identity = source_identity
-        self.volume_start = volume_start
-        self.volume_end = volume_end
-        self.cluster_size = cluster_size
-        self.limits = limits
-        self.clock = monotonic
-        self.cancelled = cancelled
-        self.bytes_read = 0
-        self.read_operations = 0
-        self.read_log = []
-
-    def search(self, signature_offsets, eligible_ranges):
-        started = self.clock()
-        stop_reason = "search_exhausted"
-        try:
-            ranges = self._ranges(eligible_ranges)
-        except _BudgetStop as stop:
-            ranges = ()
-            stop_reason = stop.reason
-        signature_values = []
-        try:
-            for value in signature_offsets:
-                signature_values.append(int(value))
-                if len(signature_values) > self.limits.max_signatures:
-                    raise _BudgetStop("signature_limit")
-        except _BudgetStop as stop:
-            stop_reason = stop.reason
-        signatures = tuple(sorted(set(signature_values)))
-        if any(value < self.volume_start or value >= self.volume_end for value in signatures):
-            raise ValueError("signature outside synthetic volume")
-        cuts = ()
-        continuations = ()
-        if stop_reason == "search_exhausted":
-            try:
-                cuts = self._cuts(signatures, ranges)
-                continuations = self._continuations(ranges)
-            except _BudgetStop as stop:
-                stop_reason = stop.reason
-        # Deduplicate hypotheses by bytes while retaining the first discovered
-        # provenance. Search order never consults fixture oracle data.
-        hypotheses = {}
-        combinations = 0
-        candidate_evaluations = 0
-        constraint_rejections = 0
-        structural_rejections = 0
-        retained_peak = 0
-        try:
-            if stop_reason != "search_exhausted":
-                raise _BudgetStop(stop_reason)
-            for signature, cut in cuts:
-                prefix_range = next(
-                    (item for item in ranges
-                     if item[0] <= signature and cut <= item[1]), None,
-                )
-                if prefix_range is None:
-                    constraint_rejections += len(continuations)
-                    continue
-                for continuation in continuations:
-                    if self.cancelled():
-                        raise _BudgetStop("cancelled")
-                    if combinations >= self.limits.combinations:
-                        raise _BudgetStop("combination_limit")
-                    combinations += 1
-                    continuation_range = next(
-                        (item for item in ranges if item[0] <= continuation < item[1]),
-                        None,
-                    )
-                    if continuation_range is None:
-                        constraint_rejections += 1
-                        continue
-                    if continuation == cut:
-                        # This is an ordinary contiguous stream and belongs to
-                        # RawContentCarver, not the fragment hypothesis set.
-                        constraint_rejections += 1
-                        continue
-                    if continuation < cut and signature < continuation_range[1]:
-                        # Exclude any candidate interval that could overlap the
-                        # known prefix; the virtual reader also checks reads.
-                        if continuation >= signature:
-                            constraint_rejections += 1
-                            continue
-                    tail_capacity = continuation_range[1] - continuation
-                    logical_limit = min(
-                        self.limits.candidate_bytes,
-                        cut - signature + tail_capacity,
-                    )
-                    if logical_limit <= cut - signature:
-                        continue
-                    reader = _VirtualSplitSource(
-                        self, signature, cut, continuation, prefix_range,
-                        continuation_range, logical_limit=logical_limit,
-                        started=started,
-                    )
-                    carver = RawContentCarver(
-                        reader,
-                        max_file_bytes=self.limits.candidate_bytes,
-                        max_decoded_png_bytes=self.limits.decoded_bytes,
-                    )
-                    retained_now = sum(len(item.data) for item in hypotheses.values())
-                    transient_estimate = min(logical_limit, self.limits.candidate_bytes) * 2
-                    if retained_now + transient_estimate > self.limits.retained_bytes:
-                        raise _BudgetStop("memory_limit")
-                    retained_peak = max(retained_peak, retained_now + transient_estimate)
-                    try:
-                        candidate_evaluations += 1
-                        data, _, reason = carver._read_png(
-                            0, logical_limit, self.limits.candidate_bytes,
-                        )
-                        if self.clock() - started >= self.limits.seconds:
-                            raise _BudgetStop("time_limit")
-                    except _BudgetStop:
-                        raise
-                    except _CandidateRejected:
-                        constraint_rejections += 1
-                        continue
-                    except OSError as exc:
-                        raise _BudgetStop("read_error") from exc
-                    retained_peak = max(retained_peak, retained_now + transient_estimate)
-                    if retained_now + transient_estimate > self.limits.retained_bytes:
-                        raise _BudgetStop("memory_limit")
-                    if data is None:
-                        structural_rejections += 1
-                        if reason in {"candidate_budget", "file_size", "decoded_data"}:
-                            # This pair was evaluated but its candidate could
-                            # not be completed within the declared file bounds.
-                            pass
-                        continue
-                    if self.source.identity != self.source_identity:
-                        raise _BudgetStop("source_identity_changed")
-                    consumed_tail = len(data) - (cut - signature)
-                    tail_end = continuation + consumed_tail
-                    spans = ((signature, cut), (continuation, tail_end))
-                    if any(start < self.volume_start or end > self.volume_end or end <= start
-                           for start, end in spans):
-                        continue
-                    if (spans[0][0] < spans[1][1] and spans[1][0] < spans[0][1]):
-                        continue
-                    hypothesis = Hypothesis(
-                        bytes(data), signature, cut, continuation, spans,
-                    )
-                    hypotheses.setdefault(hypothesis.data, hypothesis)
-        except _BudgetStop as stop:
-            stop_reason = stop.reason
-        elapsed = max(0.0, self.clock() - started)
-        if stop_reason == "search_exhausted":
-            if len(hypotheses) > 1:
-                classification = "ambiguous"
-            elif hypotheses:
-                classification = "unique_structural_hypothesis_in_scope"
-            else:
-                classification = "rejected"
-        elif stop_reason in {"read_error", "source_identity_changed"}:
-            classification = "error"
-        elif len(hypotheses) > 1:
-            classification = "ambiguous_search_incomplete"
-        elif hypotheses:
-            classification = "inconclusive_search"
-        else:
-            classification = "resource_limited_search"
-        return SearchResult(
-            tuple(hypotheses.values()), len(cuts), len(continuations),
-            combinations, candidate_evaluations, constraint_rejections,
-            structural_rejections,
-            (None if stop_reason in {
-                "eligible_range_limit", "signature_limit", "cut_offset_limit",
-                "continuation_offset_limit",
-            } else max(0, len(cuts) * len(continuations) - combinations)),
-            self.bytes_read, _unique_read_bytes(self.read_log),
-            self.read_operations, elapsed, retained_peak, stop_reason,
-            classification,
-        )
-
-    def _ranges(self, ranges):
-        result = []
-        raw = []
-        for item in ranges:
-            if len(item) != 2:
-                raise ValueError("eligible ranges must be (start, end) pairs")
-            raw.append((int(item[0]), int(item[1])))
-            if len(raw) > self.limits.max_eligible_ranges:
-                raise _BudgetStop("eligible_range_limit")
-        for low, high in sorted(raw):
-            if (low < self.volume_start or high > self.volume_end or high <= low
-                    or (result and low < result[-1][1])):
-                raise ValueError("invalid or overlapping eligible ranges")
-            result.append((low, high))
-        return tuple(result)
-
-    def _cuts(self, signatures, ranges):
-        result = []
-        for signature in signatures:
-            containing = next((item for item in ranges
-                               if item[0] <= signature < item[1]), None)
-            if containing is None:
-                continue
-            first = self._align_up(signature + 1, self.volume_start)
-            final = min(containing[1], signature + self.limits.max_cut_distance)
-            for cut in range(first, final + 1, self.cluster_size):
-                if cut > signature:
-                    result.append((signature, cut))
-                    if len(result) > self.limits.max_cut_offsets:
-                        raise _BudgetStop("cut_offset_limit")
-        return tuple(result)
-
-    def _continuations(self, ranges):
-        result = set()
-        for low, high in ranges:
-            for offset in range(self._align_up(low, self.volume_start), high,
-                                self.cluster_size):
-                result.add(offset)
-                if len(result) > self.limits.max_continuation_offsets:
-                    raise _BudgetStop("continuation_offset_limit")
-        return tuple(sorted(result))
-
-    def _align_up(self, value, origin):
-        return origin + ((value - origin + self.cluster_size - 1) // self.cluster_size) * self.cluster_size
 
 
 @dataclass(frozen=True)
@@ -463,8 +127,9 @@ def _fragmented_fixture(*, tail_cluster=12, signature_cluster=0,
 class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
     def _run(self, fixture, *, limits=Limits(), clock=time.monotonic,
              signature_offsets=None, eligible_ranges=None, cancelled=lambda: False):
-        return PNGIDATPayloadFragmentExperiment(
+        return PNGIDATPayloadFragmentReconstructor(
             fixture.source, source_identity="synthetic-source-v1",
+            identity_validator=lambda expected: fixture.source.identity == expected,
             volume_start=0, volume_end=fixture.source.size,
             cluster_size=CLUSTER, limits=limits, monotonic=clock,
             cancelled=cancelled,
@@ -475,7 +140,7 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
 
     def _oracle_matches(self, fixture, result):
         # Test-only evaluation, performed after the algorithm has returned.
-        return [hashlib.sha256(item.data).hexdigest() == fixture.expected_sha256
+        return [item.candidate_sha256 == fixture.expected_sha256
                 for item in result.hypotheses]
 
     def test_baselines_miss_split_idat_while_bounded_experiment_recovers_exact_original(self):
@@ -595,6 +260,16 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
         self.assertNotEqual("unique_structural_hypothesis_in_scope", result.classification)
         self.assertLessEqual(result.combinations, 1)
 
+    def test_incomplete_search_keeps_observed_hypothesis_inconclusive(self):
+        fixture = _fragmented_fixture(tail_cluster=8, signature_cluster=40)
+        result = self._run(fixture, limits=Limits(combinations=9),
+                           eligible_ranges=((0, fixture.source.size),))
+        self.assertEqual("combination_limit", result.stop_reason)
+        self.assertEqual("inconclusive_search", result.classification)
+        self.assertEqual(1, len(result.hypotheses))
+        self.assertFalse(result.hypotheses[0].search_complete)
+        self.assertEqual("inconclusive_search", result.hypotheses[0].search_classification)
+
     def test_independent_resource_limits_have_distinct_stop_reasons(self):
         cases = (
             (Limits(bytes_read=8), "byte_limit"),
@@ -642,10 +317,11 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
         self.assertEqual("source_identity_changed", result.stop_reason)
         self.assertNotEqual("unique_structural_hypothesis_in_scope", result.classification)
         with self.assertRaises(ValueError):
-            PNGIDATPayloadFragmentExperiment(
+            PNGIDATPayloadFragmentReconstructor(
                 MemoryDisk(b"0" * (8 * CLUSTER)),
-                source_identity="synthetic-source-v1", volume_start=0,
-                volume_end=8 * CLUSTER, cluster_size=CLUSTER,
+                source_identity="synthetic-source-v1",
+                identity_validator=lambda _expected: True,
+                volume_start=0, volume_end=8 * CLUSTER, cluster_size=CLUSTER,
             ).search((0,), ((0, 5 * CLUSTER), (4 * CLUSTER, 8 * CLUSTER)))
 
     def test_cancellation_is_reported_without_claiming_search_completion(self):
@@ -669,6 +345,150 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
         self.assertEqual("error", result.classification)
         self.assertEqual(8, result.bytes_read)
         self.assertEqual(1, result.read_operations)
+
+    def test_discovery_reconstruction_and_reverse_order_extraction_are_end_to_end(self):
+        fixture = _fragmented_fixture(tail_cluster=8, signature_cluster=40)
+        size = fixture.source.size
+        discovered = RawContentCarver(fixture.source).scan(
+            ((0, size),), collect_png_signatures=True,
+        )
+        self.assertIn(40 * CLUSTER, discovered.png_signature_offsets)
+        self.assertEqual((), discovered.files)
+
+        source_id = "synthetic-source-v1"
+        result = PNGIDATPayloadFragmentReconstructor(
+            fixture.source, source_identity=source_id,
+            identity_validator=lambda expected: (
+                expected == source_id and fixture.source.identity == expected
+            ),
+            volume_start=0, volume_end=size, cluster_size=CLUSTER,
+        ).search(discovered.png_signature_offsets, ((0, size),))
+        self.assertEqual("search_exhausted", result.stop_reason)
+        self.assertEqual("unique_structural_hypothesis_in_scope", result.classification)
+        self.assertEqual(1, len(result.hypotheses))
+        hypothesis = result.hypotheses[0]
+        self.assertGreater(hypothesis.source_ranges[0][0], hypothesis.source_ranges[1][0])
+
+        reader = PNGFragmentContentReferenceReader(
+            fixture.source, source_id,
+            lambda expected: expected == source_id and fixture.source.identity == expected,
+            result.hypotheses, volume_start=0, volume_end=size,
+            eligible_ranges=((0, size),),
+        )
+        reference = reader.reference_for(0)
+        candidate = RecoveryCandidate(
+            candidate_id=hypothesis.search_id, source_id=source_id,
+            volume_id="synthetic-volume-v1", name="reconstructed.png",
+            original_path="reconstructed.png", size_bytes=hypothesis.candidate_size_bytes,
+            filesystem_id="synthetic", discovery_methods=("internal_png_fragment_test",),
+            evidence=(RecoveryEvidence(
+                "fragment_reconstruction", "internal_png_fragment_test",
+                (("searchId", hypothesis.search_id),
+                 ("candidateSha256", hypothesis.candidate_sha256),
+                 ("searchClassification", hypothesis.search_classification),
+                 ("searchComplete", hypothesis.search_complete),
+                 ("searchStopReason", hypothesis.search_stop_reason),
+                 ("sourceRanges", repr(hypothesis.source_ranges))),
+            ),), integrity_state="unknown", recoverability="recoverable",
+            content_reference=reference,
+        )
+        node = CatalogNode(
+            candidate.candidate_id, "reconstructed.png", "reconstructed.png",
+            False, hypothesis.candidate_size_bytes, candidate,
+        )
+        node.properties["fragmentReconstruction"] = hypothesis.evidence
+        storage_source = StorageSource(
+            source_id, "physical_disk", "synthetic source", size, 512, "1",
+        )
+        workflow = make_recovery_workflow(
+            output_guard=OutputSafetyGuard(disk_mapper=lambda _path: {2}),
+            content_reader_factory=lambda _source: reader,
+        )
+        snapshot = RecoveryCatalogSnapshot(
+            RecoveryCatalog({node.node_id: node}, [node]),
+            source=storage_source, source_id=source_id, volume_id="synthetic-volume-v1",
+        )
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        source_digest_before = hashlib.sha256(fixture.source.data).hexdigest()
+        with tempfile.TemporaryDirectory(dir=repo, prefix=".phase7c2-output-") as destination:
+            summary = workflow.extract_selection(snapshot, [node], destination, {".png"})
+            extracted = (Path(destination) / "reconstructed.png").read_bytes()
+            self.assertEqual(1, summary.recovered_count)
+            self.assertEqual("recovered", summary.results[0].status)
+            self.assertEqual(fixture.expected_sha256, hashlib.sha256(extracted).hexdigest())
+            self.assertEqual(fixture.original, extracted)
+            self.assertEqual(hypothesis.candidate_sha256, hashlib.sha256(extracted).hexdigest())
+        self.assertEqual(source_digest_before, hashlib.sha256(fixture.source.data).hexdigest())
+        # The fixture oracle is consulted only after the normal extraction path.
+        self.assertEqual(fixture.actual_cut, hypothesis.cut_offset)
+        self.assertEqual(fixture.actual_continuation, hypothesis.continuation_offset)
+
+    def test_source_mutation_before_extraction_is_not_published(self):
+        fixture = _fragmented_fixture(tail_cluster=8, signature_cluster=40)
+        result = self._run(fixture, eligible_ranges=((0, fixture.source.size),))
+        self.assertEqual(1, len(result.hypotheses))
+        hypothesis = result.hypotheses[0]
+        reader = PNGFragmentContentReferenceReader(
+            fixture.source, "synthetic-source-v1",
+            lambda expected: fixture.source.identity == expected,
+            result.hypotheses, volume_start=0, volume_end=fixture.source.size,
+            eligible_ranges=((0, fixture.source.size),),
+        )
+        reference = reader.reference_for(0)
+        candidate = RecoveryCandidate(
+            candidate_id=hypothesis.search_id, source_id="synthetic-source-v1",
+            volume_id="synthetic-volume-v1", name="changed.png", original_path="changed.png",
+            size_bytes=hypothesis.candidate_size_bytes, filesystem_id="synthetic",
+            discovery_methods=("internal_png_fragment_test",), evidence=(),
+            content_reference=reference,
+        )
+        node = CatalogNode(candidate.candidate_id, "changed.png", "changed.png", False,
+                           hypothesis.candidate_size_bytes, candidate)
+        data = bytearray(fixture.source.data)
+        data[8 * CLUSTER] ^= 1
+        fixture.source.data = bytes(data)
+        storage_source = StorageSource("synthetic-source-v1", "physical_disk", "synthetic",
+                                       fixture.source.size, 512, "1")
+        snapshot = RecoveryCatalogSnapshot(
+            RecoveryCatalog({node.node_id: node}, [node]), source=storage_source,
+            source_id=storage_source.source_id,
+        )
+
+        workflow = make_recovery_workflow(
+            output_guard=OutputSafetyGuard(disk_mapper=lambda _path: {2}),
+            content_reader_factory=lambda _source: reader,
+        )
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo, prefix=".phase7c2-mutated-") as destination:
+            summary = workflow.extract_selection(snapshot, [node], destination, {".png"})
+            self.assertEqual("content_mismatch", summary.results[0].status)
+            self.assertFalse((Path(destination) / "changed.png").exists())
+
+    def test_fragment_reader_rejects_changed_identity_and_overlapping_provenance(self):
+        fixture = _fragmented_fixture(tail_cluster=8, signature_cluster=40)
+        result = self._run(fixture, eligible_ranges=((0, fixture.source.size),))
+        hypothesis = result.hypotheses[0]
+        reference = PNGFragmentContentReferenceReader(
+            fixture.source, "synthetic-source-v1", lambda _expected: False,
+            result.hypotheses, volume_start=0, volume_end=fixture.source.size,
+            eligible_ranges=((0, fixture.source.size),),
+        ).reference_for(0)
+        reader = PNGFragmentContentReferenceReader(
+            fixture.source, "synthetic-source-v1", lambda _expected: False,
+            result.hypotheses, volume_start=0, volume_end=fixture.source.size,
+            eligible_ranges=((0, fixture.source.size),),
+        )
+        with self.assertRaisesRegex(ContentReadError, "source changed"):
+            next(reader.iter_chunks(reference))
+
+        overlapping = replace(hypothesis, source_ranges=((0, 10), (5, 15)))
+        reader = PNGFragmentContentReferenceReader(
+            fixture.source, "synthetic-source-v1", lambda expected: expected == "synthetic-source-v1",
+            (overlapping,), volume_start=0, volume_end=fixture.source.size,
+            eligible_ranges=((0, fixture.source.size),),
+        )
+        with self.assertRaisesRegex(ContentReadError, "provenance validation"):
+            next(reader.iter_chunks(reference))
 
 
 if __name__ == "__main__":
