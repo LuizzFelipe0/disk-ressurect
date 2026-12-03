@@ -33,9 +33,11 @@ class PNGReconstructionResult:
 @dataclass
 class _SearchNode:
     offsets: tuple[int, ...]
-    compressed: bytes
+    compressed_bytes: int
     next_candidate: int
     spans: tuple[tuple[int, int], ...] = ()
+    decoder: object | None = None
+    decoded_bytes: int = 0
 
 
 class PNGIDATFragmentReconstructor:
@@ -50,6 +52,8 @@ class PNGIDATFragmentReconstructor:
     RETAINED_BYTES = 16 * 1024 * 1024
     PNG_DECODED_BYTES = 4 * 1024 * 1024
     TRANSIENT_BUFFER_ESTIMATE = 8 * 1024 * 1024
+    # Configured retained-memory allowance for each copied zlib decoder state.
+    ZLIB_STATE_ESTIMATE = 64 * 1024
 
     def __init__(self, source, *, volume_start, volume_end, cluster_size,
                  monotonic=time.monotonic):
@@ -154,7 +158,7 @@ class PNGIDATFragmentReconstructor:
             return (), 0, 0, 0, "invalid_prefix"
         prefix_span = (signature, signature + len(prefix))
         candidate_count = self._candidate_count(ranges, (prefix_span,))
-        frontier = [_SearchNode((), b"", 0, ())]
+        frontier = [_SearchNode((), 0, 0, ())]
         hypotheses = {}
         evaluated = set()
         pairs = reads_total = 0
@@ -226,7 +230,8 @@ class PNGIDATFragmentReconstructor:
                 next_frontier = list(frontier)
                 if node.next_candidate + 1 < candidate_count:
                     next_frontier.append(_SearchNode(
-                        node.offsets, node.compressed, node.next_candidate + 1, node.spans,
+                        node.offsets, node.compressed_bytes, node.next_candidate + 1,
+                        node.spans, node.decoder, node.decoded_bytes,
                     ))
                 if child is not None:
                     next_frontier.append(child)
@@ -261,7 +266,12 @@ class PNGIDATFragmentReconstructor:
     def _retained(frontier, hypotheses, evaluated, prefix, retained_base):
         return (
             retained_base + len(prefix)
-            + sum(len(node.compressed) + len(node.offsets) * 8 + 32 for node in frontier)
+            + sum(
+                8 + len(node.offsets) * 8 + 32
+                + (PNGIDATFragmentReconstructor.ZLIB_STATE_ESTIMATE
+                   if node.decoder is not None else 0)
+                for node in frontier
+            )
             + sum(len(candidate.data) + 96 for candidate in hypotheses.values())
             + len(evaluated) * 48
         )
@@ -295,17 +305,34 @@ class PNGIDATFragmentReconstructor:
         if kind == b"IDAT":
             if len(node.offsets) >= 4 or offset in node.offsets:
                 return None, None, used, len(raw), "search_exhausted"
-            compressed = node.compressed + payload
+            compressed_bytes = node.compressed_bytes + len(payload)
             try:
-                decoder = zlib.decompressobj()
-                decoded = decoder.decompress(compressed, self.PNG_DECODED_BYTES + 1)
-                if decoder.unconsumed_tail or decoder.unused_data:
-                    return None, None, used, len(compressed) + len(decoded), "search_exhausted"
+                decoder = (
+                    node.decoder.copy() if node.decoder is not None
+                    else zlib.decompressobj()
+                )
+                decoded = decoder.decompress(
+                    payload, self.PNG_DECODED_BYTES - node.decoded_bytes + 1,
+                )
+                decoded_bytes = node.decoded_bytes + len(decoded)
+                if (decoded_bytes > self.PNG_DECODED_BYTES
+                        or decoder.unconsumed_tail or decoder.unused_data):
+                    return (
+                        None, None, used, compressed_bytes + len(decoded),
+                        "search_exhausted",
+                    )
             except zlib.error:
-                return None, None, used, len(compressed), "search_exhausted"
-            return (_SearchNode(node.offsets + (offset,), compressed, 0,
-                                node.spans + (current_span,)), None,
-                    used, len(compressed) + len(decoded), "search_exhausted")
+                return None, None, used, compressed_bytes, "search_exhausted"
+            return (
+                _SearchNode(
+                    node.offsets + (offset,), compressed_bytes, 0,
+                    node.spans + (current_span,), decoder, decoded_bytes,
+                ),
+                None,
+                used,
+                compressed_bytes + len(decoded) + self.ZLIB_STATE_ESTIMATE,
+                "search_exhausted",
+            )
         if kind != b"IEND" or length != 0 or not node.offsets:
             return None, None, used, len(raw), "search_exhausted"
         data = bytearray(prefix)

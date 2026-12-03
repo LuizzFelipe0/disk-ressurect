@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.carving.png_idat_fragment_reconstructor import PNGIDATFragmentReconstructor
+from infrastructure.carving import png_idat_fragment_reconstructor as png_reconstruction
 from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
 from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
 from modules.catalog.dto import CarvingOptionsDto
@@ -66,8 +67,8 @@ def _fixture(seed=42, foreign=False):
     return original, bytes(data)
 
 
-def _progressive_fixture(count, seed):
-    original, prefix, idats = _parts_png(48, 32, count, level=3, seed=seed)
+def _progressive_fixture(count, seed, width=48, height=32):
+    original, prefix, idats = _parts_png(width, height, count, level=3, seed=seed)
     chunks = list(idats)
     decoy_count = 1 if count == 4 else 2
     _, _, decoys = _parts_png(3, 2, decoy_count, level=1, seed=seed + 100)
@@ -94,6 +95,48 @@ def _unique_read_bytes(read_log):
 
 
 class PNGIDATFragmentReconstructorTests(unittest.TestCase):
+    def test_incremental_zlib_state_reduces_cumulative_input_work(self):
+        original, source, ranges = _progressive_fixture(
+            3, seed=225, width=96, height=96,
+        )
+        work = {"zlib_input_bytes": 0}
+        original_factory = zlib.decompressobj
+
+        class CountingDecoder:
+            def __init__(self, decoder):
+                self.decoder = decoder
+
+            def copy(self):
+                return CountingDecoder(self.decoder.copy())
+
+            def decompress(self, data, max_length=0):
+                work["zlib_input_bytes"] += len(data)
+                return self.decoder.decompress(data, max_length)
+
+            def flush(self, *args):
+                return self.decoder.flush(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.decoder, name)
+
+        with patch.object(
+                png_reconstruction.zlib, "decompressobj",
+                side_effect=lambda *args, **kwargs: CountingDecoder(
+                    original_factory(*args, **kwargs)
+                )):
+            result = PNGIDATFragmentReconstructor(
+                source, volume_start=0, volume_end=source.size,
+                cluster_size=CLUSTER,
+            ).reconstruct((0,), ranges)
+
+        self.assertTrue(any(
+            hashlib.sha256(item.data).digest() == hashlib.sha256(original).digest()
+            for item in result.candidates
+        ))
+        # The Phase 7B starting revision replayed 913,176 input bytes for this
+        # exact fixture; keep the measured work below that deterministic baseline.
+        self.assertLess(work["zlib_input_bytes"], 913_176)
+
     def test_two_complete_idat_chunks_recover_where_contiguous_carving_misses(self):
         original, data = _fixture(foreign=True)
         source = MemoryDisk(data)
