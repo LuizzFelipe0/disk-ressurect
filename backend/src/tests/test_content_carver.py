@@ -181,6 +181,18 @@ class RawContentCarverTests(unittest.TestCase):
         self.assertEqual(stats[".png"].files_found, 1)
         self.assertGreater(stats[".png"].candidate_bytes_read, 0)
 
+    def test_reuses_signature_scan_bytes_during_candidate_validation(self):
+        disk = FakeDisk()
+        candidate = png()
+        disk.data[128:128 + len(candidate)] = candidate
+
+        result = RawContentCarver(disk, chunk_size=disk.size).scan([(0, disk.size)])
+
+        self.assertEqual([(item.offset, item.data) for item in result.files], [(128, candidate)])
+        self.assertEqual(disk.reads, [(0, disk.size)])
+        self.assertEqual(result.bytes_scanned, disk.size)
+        self.assertGreater(result.candidate_bytes_read, 0)
+
     def test_finds_png_and_pdf_signatures_across_scan_chunk_boundaries(self):
         for candidate, extension in ((png(), ".png"), (pdf(), ".pdf")):
             with self.subTest(extension=extension):

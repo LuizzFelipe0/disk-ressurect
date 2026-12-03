@@ -74,7 +74,7 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         stats = {item.extension: item for item in result.format_stats}
         self.assertEqual(1, stats[".mp4"].candidates_examined)
         self.assertEqual(len(original), stats[".mp4"].candidate_bytes_read)
-        self.assertEqual(len(source) + len(original), disk.bytes_read)
+        self.assertEqual(len(source), disk.bytes_read)
         self.assertEqual(len(source), result.bytes_scanned)
         self.assertNotEqual(hashlib.sha256(original).digest(),
                             hashlib.sha256(candidates[0].data).digest())

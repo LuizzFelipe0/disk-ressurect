@@ -364,12 +364,18 @@ class RawContentCarver:
                         candidate_limits_by_extension[family] = True
                         continue
                     candidates_by_extension[family] += 1
-                    candidate, bytes_read, limit_reason = self._read_candidate(
-                        family,
-                        candidate_offset,
-                        range_end,
-                        format_remaining,
-                    )
+                    # Reuse only the bytes read in this iteration. A saved carry
+                    # may come from an earlier pass and must be revalidated.
+                    self._candidate_scan_window = (cursor, data)
+                    try:
+                        candidate, bytes_read, limit_reason = self._read_candidate(
+                            family,
+                            candidate_offset,
+                            range_end,
+                            format_remaining,
+                        )
+                    finally:
+                        self._candidate_scan_window = None
                     candidate_bytes_read += bytes_read
                     bytes_by_extension[family] += bytes_read
                     file_size_limits_by_extension[family] |= limit_reason == "file_size"
@@ -759,7 +765,7 @@ class RawContentCarver:
             )
             if request_size <= 0:
                 break
-            data = bytes(self.disk.read_at(cursor, request_size))
+            data = bytes(self._read_candidate_source(cursor, request_size))
             if len(data) != request_size:
                 raise OSError(
                     f"Short {family} candidate read at {cursor:#x}: "
@@ -810,7 +816,7 @@ class RawContentCarver:
             )
             if request_size <= 0:
                 break
-            data = bytes(self.disk.read_at(cursor, request_size))
+            data = bytes(self._read_candidate_source(cursor, request_size))
             if len(data) != request_size:
                 raise OSError(
                     f"Short OOXML candidate read at {cursor:#x}: {len(data)} of {request_size} bytes"
@@ -899,12 +905,34 @@ class RawContentCarver:
         if (size < 0 or offset + size > range_end or size > byte_budget
                 or offset + size > int(self.disk.size)):
             return None
-        data = bytes(self.disk.read_at(offset, size))
+        data = bytes(self._read_candidate_source(offset, size))
         if len(data) != size:
             raise OSError(
                 f"Short candidate read at {offset:#x}: received {len(data)} of {size} bytes"
             )
         return data
+
+    def _read_candidate_source(self, offset, size):
+        """Reuse bytes already read by signature discovery for this candidate."""
+        window = getattr(self, "_candidate_scan_window", None)
+        if window is None or size <= 0:
+            return self.disk.read_at(offset, size)
+
+        window_start, window_data = window
+        window_end = window_start + len(window_data)
+        read_end = offset + size
+        overlap_start = max(offset, window_start)
+        overlap_end = min(read_end, window_end)
+        if overlap_start >= overlap_end:
+            return self.disk.read_at(offset, size)
+
+        parts = []
+        if offset < overlap_start:
+            parts.append(self.disk.read_at(offset, overlap_start - offset))
+        parts.append(window_data[overlap_start - window_start:overlap_end - window_start])
+        if overlap_end < read_end:
+            parts.append(self.disk.read_at(overlap_end, read_end - overlap_end))
+        return b"".join(parts)
 
     def _read_jpeg(self, offset: int, range_end: int, byte_budget: int):
         if offset < 0 or offset + len(self.SIGNATURE) > range_end:
@@ -924,7 +952,7 @@ class RawContentCarver:
             )
             if request_size <= 0:
                 break
-            data = bytes(self.disk.read_at(cursor, request_size))
+            data = bytes(self._read_candidate_source(cursor, request_size))
             if len(data) != request_size:
                 raise OSError(
                     f"Short candidate read at {cursor:#x}: received {len(data)} of {request_size} bytes"
@@ -968,7 +996,7 @@ class RawContentCarver:
                 elif size >= 0 and len(content) + size > self.max_file_bytes:
                     limit_reason = "file_size"
                 return None
-            data = bytes(self.disk.read_at(cursor, size))
+            data = bytes(self._read_candidate_source(cursor, size))
             if len(data) != size:
                 raise OSError(
                     f"Short PNG candidate read at {cursor:#x}: {len(data)} of {size} bytes"
@@ -1085,7 +1113,7 @@ class RawContentCarver:
                                self.max_file_bytes - len(content), byte_budget - bytes_read)
             if request_size <= 0:
                 break
-            data = bytes(self.disk.read_at(cursor, request_size))
+            data = bytes(self._read_candidate_source(cursor, request_size))
             if len(data) != request_size:
                 raise OSError(
                     f"Short PDF candidate read at {cursor:#x}: {len(data)} of {request_size} bytes"
