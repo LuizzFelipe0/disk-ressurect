@@ -303,10 +303,20 @@ class JpegEvidenceDiscovery(JpegFragmentDiscovery):
     order. The marker scanner can safely reject malformed framing/restart
     sequences; Pillow remains secondary structural evidence, never integrity.
     """
+    def __init__(self, *args, cancelled=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cancelled = cancelled or (lambda: False)
+
+    def _accept_decoded_candidate(self, candidate, decoder_warnings):
+        """Test-only extension point; default keeps historical behavior."""
+        return True
+
     def run(self):
         started=self.clock(); pairs=peak=reads=points=rejected=decodes=warned=decoder_errors=0
         found=[]; reason="search_exhausted"; source_ranges=[]; external_cache={}
         try:
+            if self.cancelled():
+                reason="cancelled"; raise StopIteration
             if self.alignment < 1: raise ValueError("alignment must be positive")
             cut_end=min(self.source.size,self.sig+self.max_candidate)
             initial_size=cut_end-self.sig
@@ -340,6 +350,8 @@ class JpegEvidenceDiscovery(JpegFragmentDiscovery):
 
             for cut in cuts:
                 for continuation in starts:
+                    if self.cancelled():
+                        reason="cancelled"; raise StopIteration
                     if pairs>=self.max_pairs:
                         reason="combination_limit"; raise StopIteration
                     if self.clock()-started>=self.max_seconds:
@@ -377,8 +389,10 @@ class JpegEvidenceDiscovery(JpegFragmentDiscovery):
                                 decoder_errors+=1
                             else:
                                 if decode_warnings: warned+=1
-                                candidate_found=possible
-                                break
+                                if self._accept_decoded_candidate(possible,decode_warnings):
+                                    candidate_found=possible
+                                    break
+                                rejected+=1
                         else:
                             rejected+=1
                         search_from=eoi+2
