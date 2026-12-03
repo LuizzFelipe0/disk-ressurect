@@ -187,14 +187,21 @@ class FreeClusterRangeCollector:
     DEFAULT_MAX_RANGES = 8192
 
     def __init__(self, volume_start, cluster_size, cluster_count, *, max_bytes=DEFAULT_MAX_BYTES,
-                 max_ranges=DEFAULT_MAX_RANGES, start_range_index=0):
+                 max_ranges=DEFAULT_MAX_RANGES, start_range_index=0,
+                 capture_allocated_ranges=False,
+                 allocated_max_bytes=DEFAULT_MAX_BYTES,
+                 allocated_max_ranges=DEFAULT_MAX_RANGES):
         self.volume_start = int(volume_start)
         self.cluster_size = int(cluster_size)
         self.cluster_count = max(0, int(cluster_count))
         self.max_bytes = max(0, int(max_bytes))
         self.max_ranges = max(0, int(max_ranges))
         self.start_range_index = max(0, int(start_range_index))
+        self.capture_allocated_ranges = bool(capture_allocated_ranges)
+        self.allocated_max_bytes = max(0, int(allocated_max_bytes))
+        self.allocated_max_ranges = max(0, int(allocated_max_ranges))
         self.ranges = []
+        self.allocated_ranges = []
         self._run_start = None
         self._run_end = None
         self._retained_bytes = 0
@@ -206,6 +213,9 @@ class FreeClusterRangeCollector:
         self._allocated_run_end = None
         self._allocated_range_count = 0
         self._allocated_cluster_count = 0
+        self._allocated_retained_bytes = 0
+        self._allocated_truncated = False
+        self._allocated_pending_range_count = 0
 
     def consume(self, bitmap_chunk, bitmap_byte_offset):
         data = bytes(bitmap_chunk)
@@ -245,7 +255,7 @@ class FreeClusterRangeCollector:
             covered_end = min(covered_end, self._byte_limit_range_index)
         pending_count = max(0, self._range_count - covered_end)
         self.truncated = self._byte_limit_reached or has_more
-        return {
+        result = {
             "ranges": tuple(self.ranges),
             "retainedBytes": self._retained_bytes,
             "rangeCapBytes": self.max_bytes,
@@ -261,6 +271,21 @@ class FreeClusterRangeCollector:
             "allocationEvidenceExcludedRangeCount": self._allocated_range_count,
             "allocationEvidenceExcludedClusterCount": self._allocated_cluster_count,
         }
+        if self.capture_allocated_ranges:
+            retained_clusters = self._allocated_retained_bytes // self.cluster_size
+            observed_bytes = self._allocated_cluster_count * self.cluster_size
+            result.update({
+                "allocatedRanges": tuple(self.allocated_ranges),
+                "allocatedRetainedBytes": self._allocated_retained_bytes,
+                "allocatedRangeCapBytes": self.allocated_max_bytes,
+                "allocatedObservedRangeCount": self._allocated_range_count,
+                "allocatedPendingRangeCount": self._allocated_pending_range_count,
+                "allocatedPendingBytes": max(0, observed_bytes - self._allocated_retained_bytes),
+                "allocatedTruncated": self._allocated_truncated,
+                "allocatedObservedBytes": observed_bytes,
+                "allocatedRetainedClusters": retained_clusters,
+            })
+        return result
 
     def _consume_allocated_run(self, start, end):
         if self._allocated_run_end == start:
@@ -274,8 +299,29 @@ class FreeClusterRangeCollector:
             return
         cluster_count = self._allocated_run_end - self._allocated_run_start
         if cluster_count > 0:
+            range_start = self._allocated_run_start
             self._allocated_range_count += 1
             self._allocated_cluster_count += cluster_count
+            if self.capture_allocated_ranges:
+                available_bytes = max(
+                    0, self.allocated_max_bytes - self._allocated_retained_bytes,
+                )
+                available_clusters = available_bytes // self.cluster_size
+                retained_clusters = min(cluster_count, available_clusters)
+                retained_run = (
+                    retained_clusters > 0
+                    and len(self.allocated_ranges) < self.allocated_max_ranges
+                )
+                if retained_run:
+                    retained_end = range_start + retained_clusters
+                    self.allocated_ranges.append((
+                        self.volume_start + range_start * self.cluster_size,
+                        self.volume_start + retained_end * self.cluster_size,
+                    ))
+                    self._allocated_retained_bytes += retained_clusters * self.cluster_size
+                if not retained_run or retained_clusters < cluster_count:
+                    self._allocated_truncated = True
+                    self._allocated_pending_range_count += 1
         self._allocated_run_start = None
         self._allocated_run_end = None
 

@@ -214,6 +214,31 @@ class DiskReadCoverageTests(unittest.TestCase):
         self.assertIsNone(result["nextRangeIndex"])
         self.assertFalse(result["truncated"])
 
+    def test_free_cluster_collector_can_capture_allocated_ranges_with_separate_caps(self):
+        # Allocated runs are opt-in evidence and must not change trusted-free output.
+        bitmap = bytes((0b00101101,))  # allocated clusters 0, 2, 3, 5
+        collector = FreeClusterRangeCollector(
+            4096, 512, 8, max_bytes=4096,
+            capture_allocated_ranges=True,
+            allocated_max_bytes=1024,
+            allocated_max_ranges=2,
+        )
+        collector.consume(bitmap, 0)
+
+        result = collector.finish()
+
+        self.assertEqual(result["ranges"], ((4608, 5120), (6144, 6656), (7168, 8192)))
+        self.assertEqual(result["allocatedRanges"], ((4096, 4608), (5120, 5632)))
+        self.assertEqual(result["allocatedObservedBytes"], 2048)
+        self.assertEqual(result["allocatedRetainedBytes"], 1024)
+        self.assertEqual(result["allocatedPendingBytes"], 1024)
+        self.assertTrue(result["allocatedTruncated"])
+
+        default = FreeClusterRangeCollector(4096, 512, 8)
+        default.consume(bitmap, 0)
+        default_result = default.finish()
+        self.assertNotIn("allocatedRanges", default_result)
+
     def test_finds_ntfs_and_fat_boot_signatures_across_the_entire_disk(self):
         data = bytearray(4096)
         data[1027:1035] = b"NTFS    "
