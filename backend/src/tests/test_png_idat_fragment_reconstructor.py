@@ -193,6 +193,176 @@ class PNGIDATFragmentReconstructorTests(unittest.TestCase):
                 self.assertLessEqual(contiguous_unique, contiguous_total)
                 self.assertLessEqual(reconstructed_unique, result.bytes_read)
 
+    def test_catalog_revalidation_preserves_logical_order_when_physical_extents_descend(self):
+        from types import SimpleNamespace
+
+        from infrastructure.filesystems.ntfs.readers.content_reference_store import (
+            NTFSContentReferenceStore,
+        )
+        from modules.catalog.entities import CatalogNode, RecoveryCatalog
+        from modules.recovery.entities import ContentReference, RecoveryCandidate
+
+        original, _ = _fixture(seed=203)
+        split = len(original) // 2
+        first_extent = (4096, 4096 + split)
+        second_extent = (32, 32 + len(original) - split)
+        image = bytearray(first_extent[1] + 32)
+        image[first_extent[0]:first_extent[1]] = original[:split]
+        image[second_extent[0]:second_extent[1]] = original[split:]
+
+        source_id = "synthetic-source"
+        volume_id = "synthetic-volume"
+        candidate_id = "synthetic-png-candidate"
+        reference = ContentReference(
+            candidate_id, source_id, len(original), hashlib.sha256(original).hexdigest(),
+        )
+        candidate = RecoveryCandidate(
+            candidate_id, source_id, volume_id, "fragmented.png", None,
+            len(original), None, ("fragment_reconstruction",), (),
+            integrity_state="unknown", content_reference=reference,
+        )
+        ranges = (first_extent, second_extent)
+        evidence = {
+            "strategy": "aligned_complete_idat_chunks",
+            "signatureOffset": first_extent[0],
+            "sourceRanges": ranges,
+            "orderedFragments": (
+                (0, *first_extent),
+                (1, *second_extent),
+            ),
+            "validation": "png_structure_hypothesis",
+            "hypothesisStatus": "unique_hypothesis_in_scope",
+            "searchStopReason": "search_exhausted",
+        }
+        node = CatalogNode(
+            candidate_id, "fragmented.png", "fragmented.png", False,
+            len(original), candidate, {"fragmentReconstruction": evidence},
+        )
+        snapshot = SimpleNamespace(catalog=RecoveryCatalog({candidate_id: node}))
+        source = SimpleNamespace(source_id=source_id)
+        volume = SimpleNamespace()
+        retained = SimpleNamespace(record=SimpleNamespace(resident_data=original))
+        store = NTFSContentReferenceStore()
+        store.register(candidate_id, source, volume, retained)
+        builder = CatalogBuilder(content_reference_store=store)
+        disk = MemoryDisk(image)
+
+        candidates, bytes_read, source_changed = builder._revalidate_png_fragment_candidates(
+            disk, snapshot, ((0, len(image)),), volume_start=0, volume_end=len(image),
+        )
+
+        self.assertFalse(source_changed)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(len(original), bytes_read)
+        self.assertEqual(
+            [(first_extent[0], split), (second_extent[0], len(original) - split)],
+            disk.read_log,
+        )
+        self.assertEqual(original, candidates[0].data)
+        self.assertEqual(hashlib.sha256(original).hexdigest(),
+                         hashlib.sha256(candidates[0].data).hexdigest())
+        self.assertEqual(evidence, candidates[0].evidence)
+        self.assertEqual("unknown", candidate.integrity_state)
+
+        # Older candidate evidence omitted explicit fragment indices; its
+        # sourceRanges sequence already encoded logical order.
+        legacy_evidence = dict(evidence)
+        legacy_evidence.pop("orderedFragments")
+        node.properties["fragmentReconstruction"] = legacy_evidence
+        legacy_candidates, legacy_bytes_read, legacy_changed = (
+            builder._revalidate_png_fragment_candidates(
+                MemoryDisk(image), snapshot, ((0, len(image)),),
+                volume_start=0, volume_end=len(image),
+            )
+        )
+        self.assertFalse(legacy_changed)
+        self.assertEqual(len(original), legacy_bytes_read)
+        self.assertEqual(original, legacy_candidates[0].data)
+
+    def test_catalog_revalidation_rejects_invalid_physical_or_logical_extents(self):
+        from types import SimpleNamespace
+
+        from infrastructure.filesystems.ntfs.readers.content_reference_store import (
+            NTFSContentReferenceStore,
+        )
+        from modules.catalog.entities import CatalogNode, RecoveryCatalog
+        from modules.recovery.entities import ContentReference, RecoveryCandidate
+
+        original, _ = _fixture(seed=204)
+        split = len(original) // 2
+        good_ranges = ((256, 256 + split), (32, 32 + len(original) - split))
+        image = bytearray(512 + len(original))
+        image[good_ranges[0][0]:good_ranges[0][1]] = original[:split]
+        image[good_ranges[1][0]:good_ranges[1][1]] = original[split:]
+        source_id = "synthetic-source"
+        volume_id = "synthetic-volume"
+        candidate_id = "synthetic-png-candidate"
+
+        invalid_layouts = (
+            ("physical_overlap", (
+                (256, 256 + split),
+                (255 + split, 255 + split + len(original) - split),
+            ), None, len(original)),
+            ("outside_volume", (
+                (256, 256 + split),
+                (512, 512 + len(original) - split),
+            ), 512 + len(original) - split - 1, len(original)),
+            ("zero_length", (
+                (32, 32),
+                (64, 64 + len(original)),
+            ), None, len(original)),
+            ("negative_length", (
+                (32, 31),
+                (64, 65 + len(original)),
+            ), None, len(original)),
+            ("declared_size_mismatch", good_ranges, None, len(original) - 1),
+            ("inconsistent_logical_order", good_ranges, None, len(original)),
+        )
+        for label, source_ranges, volume_end, declared_size in invalid_layouts:
+            with self.subTest(layout=label):
+                ordered_fragments = (
+                    ((1, *good_ranges[0]), (0, *good_ranges[1]))
+                    if label == "inconsistent_logical_order"
+                    else tuple((index, *extent)
+                               for index, extent in enumerate(source_ranges))
+                )
+                reference = ContentReference(
+                    candidate_id, source_id, declared_size,
+                    hashlib.sha256(original).hexdigest(),
+                )
+                candidate = RecoveryCandidate(
+                    candidate_id, source_id, volume_id, "fragmented.png", None,
+                    declared_size, None, ("fragment_reconstruction",), (),
+                    integrity_state="unknown", content_reference=reference,
+                )
+                evidence = {
+                    "strategy": "aligned_complete_idat_chunks",
+                    "signatureOffset": source_ranges[0][0],
+                    "sourceRanges": source_ranges,
+                    "orderedFragments": ordered_fragments,
+                }
+                node = CatalogNode(
+                    candidate_id, "fragmented.png", "fragmented.png", False,
+                    len(original), candidate, {"fragmentReconstruction": evidence},
+                )
+                snapshot = SimpleNamespace(catalog=RecoveryCatalog({candidate_id: node}))
+                retained = SimpleNamespace(record=SimpleNamespace(resident_data=original))
+                store = NTFSContentReferenceStore()
+                store.register(candidate_id, SimpleNamespace(source_id=source_id),
+                               SimpleNamespace(), retained)
+                disk = MemoryDisk(image)
+                candidates, bytes_read, source_changed = CatalogBuilder(
+                    content_reference_store=store,
+                )._revalidate_png_fragment_candidates(
+                    disk, snapshot, ((0, len(image)),), volume_start=0,
+                    volume_end=len(image) if volume_end is None else volume_end,
+                )
+
+                self.assertEqual((), candidates)
+                self.assertEqual(0, bytes_read)
+                self.assertTrue(source_changed)
+                self.assertEqual([], disk.read_log)
+
     def test_two_valid_decodings_remain_ambiguous(self):
         _, prefix, _ = _parts_png(8, 4, 2, level=3, seed=18)
         alternatives = []

@@ -1091,19 +1091,35 @@ class CatalogBuilder:
                     (int(start), int(end)) for start, end in evidence["sourceRanges"]
                 )
                 signature_offset = int(evidence["signatureOffset"])
+                ordered_fragments = evidence.get("orderedFragments")
+                if ordered_fragments is not None:
+                    ordered_fragments = tuple(
+                        (int(index), int(start), int(end))
+                        for index, start, end in ordered_fragments
+                    )
             except (KeyError, TypeError, ValueError):
                 source_changed = True
                 continue
             total = sum(end - start for start, end in source_ranges)
+            # sourceRanges is in logical reconstruction order. Its sequence
+            # implies dense logical offsets by cumulative extent length; use
+            # a separate physical ordering only for overlap validation.
+            physical_ranges = tuple(sorted(source_ranges))
             if (not source_ranges or total <= 0
+                    or signature_offset != source_ranges[0][0]
+                    or total != reference.size_bytes
                     or total > PNGIDATFragmentReconstructor.MAX_CANDIDATE_BYTES
                     or any(start < volume_start or end > volume_end or end <= start
                            for start, end in source_ranges)
-                    or tuple(sorted(source_ranges)) != source_ranges
                     or any(left[1] > right[0]
-                           for left, right in zip(source_ranges, source_ranges[1:]))
+                           for left, right in zip(physical_ranges, physical_ranges[1:]))
                     or any(not any(low <= start and end <= high for low, high in ranges)
-                           for start, end in source_ranges)):
+                           for start, end in source_ranges)
+                    or (ordered_fragments is not None
+                        and ordered_fragments != tuple(
+                            (index, start, end)
+                            for index, (start, end) in enumerate(source_ranges)
+                        ))):
                 source_changed = True
                 continue
             byte_limit = (
