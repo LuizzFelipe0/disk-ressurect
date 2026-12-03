@@ -43,6 +43,8 @@ class _CompactContentRecord:
         "data_attribute_flags", "data_unsupported_reason",
         "is_metadata_consistent", "data_extent_resolution",
         "data_extent_count", "data_extent_resolution_reason",
+        "fragment_source_ranges", "fragment_eligible_ranges",
+        "fragment_search_id", "fragment_reconstruction_evidence",
     )
 
     def __init__(self, record):
@@ -57,6 +59,17 @@ class _CompactContentRecord:
         self.data_extent_resolution = getattr(record, "data_extent_resolution", None)
         self.data_extent_count = getattr(record, "data_extent_count", None)
         self.data_extent_resolution_reason = getattr(record, "data_extent_resolution_reason", None)
+        self.fragment_source_ranges = tuple(
+            tuple(int(value) for value in item)
+            for item in (getattr(record, "fragment_source_ranges", ()) or ())
+        )
+        self.fragment_eligible_ranges = tuple(
+            tuple(int(value) for value in item)
+            for item in (getattr(record, "fragment_eligible_ranges", ()) or ())
+        )
+        self.fragment_search_id = str(getattr(record, "fragment_search_id", "") or "")
+        evidence = getattr(record, "fragment_reconstruction_evidence", None)
+        self.fragment_reconstruction_evidence = dict(evidence) if isinstance(evidence, dict) else None
 
 
 class _CompactContentNode:

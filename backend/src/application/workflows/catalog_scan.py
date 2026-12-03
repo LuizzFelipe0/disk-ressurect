@@ -55,6 +55,7 @@ class CatalogScanWorkflow:
                 validation_progress_callback=validation_progress_callback,
                 phase_callback=phase_callback,
                 session_source_id=session_source_id,
+                cancellation_requested=cancellation_requested,
             )
 
         continuation_source_id = str(session_source_id)
@@ -108,6 +109,7 @@ class CatalogScanWorkflow:
                     validation_progress_callback=validation_progress_callback,
                     phase_callback=phase_callback,
                     session_source_id=continuation_source_id,
+                    cancellation_requested=cancellation_requested,
                     operation_budget_usage=operation_budget_usage,
                     abort_on_validation_error=True,
                 )
@@ -209,6 +211,7 @@ class CatalogScanWorkflow:
         validation_progress_callback,
         phase_callback,
         session_source_id=None,
+        cancellation_requested=None,
         operation_budget_usage=None,
         abort_on_validation_error=False,
     ) -> CatalogScanOutcome:
@@ -760,6 +763,8 @@ class CatalogScanWorkflow:
                         "carving_checkpoint_callback": carving_checkpoint_callback,
                         "phase_callback": phase_callback,
                     }
+                    if getattr(carving_options, "enable_png_fragment_reconstruction", False):
+                        build_options["cancellation_requested"] = cancellation_requested
                     if session_cataloging:
                         build_options.update({
                             "raw_candidate_references": raw_candidate_references,

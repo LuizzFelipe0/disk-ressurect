@@ -73,11 +73,14 @@ def create_handler(cache_path=None, inventory=None, workflow=None, scan_reposito
         CatalogService(),
         workflow if workflow is not None else RecoveryWorkflow(
             OutputSafetyGuard(),
-            lambda source: NTFSContentReferenceReader(reader_factory, reference_store),
+            lambda source: NTFSContentReferenceReader(
+                reader_factory, reference_store, storage_service.is_source_current,
+            ),
             FileSignatureValidator, Extractor,
         ),
         source_resolver=storage_service.get_physical_source,
         storage_service=storage_service,
+        content_reference_store=reference_store,
     )
 
 

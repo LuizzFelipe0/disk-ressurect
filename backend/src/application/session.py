@@ -14,6 +14,7 @@ class RecoverySession:
         self.volumes = {}
         self.volume_source_ids = {}
         self.snapshot = None
+        self.catalog_volume_id = None
         self.nodes = {}
         self._node_ids_by_identity = {}
         self._raw_carving_checkpoints = {}
@@ -23,6 +24,7 @@ class RecoverySession:
         self._raw_range_progress_lock = threading.RLock()
         self._raw_generation = 0
         self._raw_carving_lock = threading.RLock()
+        self._advanced_discovery_started = False
 
     @contextmanager
     def raw_carving_operation(self):
@@ -316,16 +318,27 @@ class RecoverySession:
     def get_volume_source_id(self, volume_id):
         return self.volume_source_ids.get(volume_id)
 
-    def set_catalog(self, snapshot):
+    def set_catalog(self, snapshot, volume_id=None):
         with self._raw_carving_lock:
+            if self.snapshot is not snapshot:
+                self._advanced_discovery_started = False
             if not any(entry[1] is snapshot for entry in self._raw_catalogs.values()):
                 self._raw_carving_checkpoints.clear()
                 self._raw_carving_checkpoint_bytes = 0
                 self._raw_catalogs.clear()
         self.snapshot = snapshot
+        self.catalog_volume_id = volume_id
         self.nodes = snapshot.catalog.nodes
         self._node_ids_by_identity = {}
         return self.node_ids_by_identity()
+
+    def begin_advanced_discovery(self):
+        """Allow one bounded expanded scan per in-memory catalog generation."""
+        with self._raw_carving_lock:
+            if self.snapshot is None or self._advanced_discovery_started:
+                return False
+            self._advanced_discovery_started = True
+            return True
 
     def node_ids_by_identity(self):
         return self._node_ids_by_identity

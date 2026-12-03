@@ -27,6 +27,7 @@ class RecoveryCommandHandler:
         validation_service: ValidationService, catalog_builder, catalog_service,
         recovery_service, session=None,
         source_resolver=None, storage_service=None,
+        content_reference_store=None,
     ):
         self.disk_service = disk_service
         self.deep_scan_service = deep_scan_service
@@ -36,6 +37,7 @@ class RecoveryCommandHandler:
         self.recovery_service = recovery_service
         self.source_resolver = source_resolver
         self.storage_service = storage_service
+        self.content_reference_store = content_reference_store
         self.session = session if session is not None else RecoverySession()
         self._cancel_lock = threading.RLock()
         self._active_cancellations = {}
@@ -48,8 +50,10 @@ class RecoveryCommandHandler:
         )
 
     def prepare_cancellation(self, message):
-        """Register a scan token before the transport starts its worker thread."""
-        if not isinstance(message, dict) or message.get("operation") != "scan_catalog":
+        """Register a cancellation token before a bounded worker starts."""
+        if not isinstance(message, dict) or message.get("operation") not in {
+            "scan_catalog", "expanded_discovery", "partial_export",
+        }:
             return
         payload = message.get("payload")
         operation_id = payload.get("operationId") if isinstance(payload, dict) else None
@@ -66,7 +70,8 @@ class RecoveryCommandHandler:
             request = CommandRequestDto.from_message(message)
             operation_id = request.payload.get("operationId")
             cancellation = None
-            if request.operation == "scan_catalog" and isinstance(operation_id, str) and operation_id:
+            if request.operation in {"scan_catalog", "expanded_discovery", "partial_export"} \
+                    and isinstance(operation_id, str) and operation_id:
                 with self._cancel_lock:
                     cancellation = self._active_cancellations.setdefault(
                         operation_id, threading.Event(),
@@ -88,11 +93,13 @@ class RecoveryCommandHandler:
                 raw_payload.get("operationId") if isinstance(raw_payload, dict) else None
             )
             cleanup_operation_id = operation_id or raw_operation_id
-            scan_request = (
-                request.operation == "scan_catalog" if request is not None else
-                isinstance(message, dict) and message.get("operation") == "scan_catalog"
+            cancellable_request = (
+                request.operation in {"scan_catalog", "expanded_discovery", "partial_export"}
+                if request is not None else isinstance(message, dict) and message.get("operation") in {
+                    "scan_catalog", "expanded_discovery", "partial_export",
+                }
             )
-            if scan_request and isinstance(cleanup_operation_id, str) and cleanup_operation_id:
+            if cancellable_request and isinstance(cleanup_operation_id, str) and cleanup_operation_id:
                 with self._cancel_lock:
                     self._active_cancellations.pop(cleanup_operation_id, None)
 
@@ -238,7 +245,163 @@ class RecoveryCommandHandler:
                 results_truncated=len(summary.results) > len(details),
                 status_counts=status_counts,
             ).to_dict()
+        if operation == "expanded_discovery":
+            return self._expanded_discovery(payload, emit)
+        if operation == "partial_export":
+            return self._partial_export(payload)
         raise ValueError(f"Unknown operation: {operation}")
+
+    def _current_source_validator(self, expected_source_id):
+        return lambda _source_id: bool(
+            _source_id == expected_source_id
+            and self.storage_service is not None
+            and self.storage_service.is_source_current(expected_source_id)
+        )
+
+    def _expanded_discovery(self, payload, emit):
+        unknown = set(payload) - {"volumeId", "authorizeUnknownAllocation", "operationId"}
+        if unknown:
+            raise ValueError("expandedDiscovery contains unsupported fields")
+        volume_id = payload.get("volumeId")
+        if not isinstance(volume_id, str) or not volume_id:
+            raise ValueError("volumeId must be a non-empty string")
+        if payload.get("authorizeUnknownAllocation") is not True:
+            raise ValueError("Unknown-allocation scanning requires explicit authorization")
+        if self.storage_service is None:
+            raise RuntimeError("Verified storage sources are unavailable")
+        volume = self.session.get_volume(volume_id)
+        source_id = self.session.get_volume_source_id(volume_id)
+        snapshot = self.session.require_snapshot()
+        if (not source_id or snapshot.source_id != source_id
+                or self.session.catalog_volume_id != volume_id
+                or snapshot.source is None):
+            raise ValueError("Build a catalog for this verified source and partition first")
+        source = snapshot.source
+        if not self.storage_service.is_source_current(source_id):
+            raise ValueError("Selected source identity changed; rescan before advanced discovery")
+        start = int(volume.partition_offset)
+        end = start + int(volume.partition_size)
+        cluster_size = int(volume.cluster_size)
+        if (start < 0 or end > int(source.size_bytes) or cluster_size <= 0
+                or end <= start or (end - start) % cluster_size):
+            raise ValueError("Selected partition geometry is invalid for bounded discovery")
+        if not self.session.begin_advanced_discovery():
+            raise ValueError("Expanded discovery already used for this catalog; rebuild before another bounded pass")
+        from infrastructure.carving.expanded_physical_discovery import (
+            ExpandedDiscoveryLimits, ExpandedPhysicalDiscovery,
+        )
+        reader = self.storage_service.open_reader(source)
+        operation_id = str(payload.get("operationId", ""))
+        try:
+            result = ExpandedPhysicalDiscovery(
+                reader, source_identity=source_id, volume_start=start, volume_end=end,
+                cluster_size=cluster_size,
+                limits=ExpandedDiscoveryLimits(
+                    range_bytes_per_tier=8 * 1024 * 1024,
+                    scan_bytes_per_tier=8 * 1024 * 1024,
+                    scan_bytes_total=8 * 1024 * 1024,
+                    source_read_bytes_total=16 * 1024 * 1024,
+                    candidate_read_bytes_total=4 * 1024 * 1024,
+                    candidate_read_bytes_per_format=2 * 1024 * 1024,
+                    retained_candidate_bytes=2 * 1024 * 1024,
+                    candidate_count=32,
+                    max_file_bytes=2 * 1024 * 1024,
+                    time_seconds=2.0,
+                ),
+            ).discover(
+                enabled=True, bitmap_valid=False,
+                identity_validator=self._current_source_validator(source_id),
+                cancelled=lambda: self._operation_cancelled(operation_id),
+            )
+        finally:
+            reader.close()
+        return {
+            "status": result.status,
+            "stopReason": result.stop_reason,
+            "sourceIdentity": result.source_identity,
+            "volumeStart": result.volume_start,
+            "volumeEnd": result.volume_end,
+            "allocationEvidence": result.bitmap_status,
+            "tiers": result.tiers,
+            "candidates": [{
+                "offset": item.offset, "extension": item.extension,
+                "sizeBytes": item.size_bytes, "sha256": item.sha256,
+                "allocationStatuses": list(item.allocation_statuses),
+                "structuralStatus": item.structural_status,
+                "historicalAttribution": item.historical_attribution,
+            } for item in result.candidates],
+            "sourceReadBytes": result.source_read_bytes_returned,
+            "requestedSourceBytes": result.source_read_bytes_requested,
+            "sourceReadOperations": result.source_read_operations,
+            "uniqueSourceBytes": result.unique_source_bytes,
+            "scanBytes": result.bytes_scanned,
+            "candidateValidationBytes": result.candidate_validation_bytes,
+            "peakCandidateBufferBytes": result.peak_candidate_buffer_bytes,
+            "pendingRangeBytes": result.pending_range_bytes,
+            "elapsedSeconds": result.elapsed_seconds,
+        }
+
+    def _partial_export(self, payload):
+        unknown = set(payload) - {"nodeId", "outputDirectory", "operationId"}
+        if unknown:
+            raise ValueError("partialExport contains unsupported fields")
+        node_id = payload.get("nodeId")
+        destination = payload.get("outputDirectory")
+        if not isinstance(node_id, str) or not node_id:
+            raise ValueError("nodeId must be a non-empty string")
+        if not isinstance(destination, str) or not destination.strip():
+            raise ValueError("Choose an output directory before partial export")
+        if self.storage_service is None or self.content_reference_store is None:
+            raise RuntimeError("Partial NTFS export dependencies are unavailable")
+        snapshot = self.session.require_snapshot()
+        node = self.session.get_node(node_id)
+        if node.is_directory or node.candidate is None:
+            raise ValueError("Select one file candidate for partial export")
+        if node.candidate.source_id != snapshot.source_id:
+            raise ValueError("Selected candidate does not belong to the current source")
+        if not self.storage_service.is_source_current(snapshot.source_id):
+            raise ValueError("Selected source identity changed; rebuild the catalog")
+        from infrastructure.recovery.ntfs_partial_extent_exporter import NTFSPartialExtentExporter
+        exporter = NTFSPartialExtentExporter(
+            self.storage_service.open_reader,
+            self.content_reference_store,
+            lambda source, _disk: (
+                source.source_id if self.storage_service.is_source_current(source.source_id) else None
+            ),
+            self.recovery_service.output_guard,
+        )
+        result = exporter.export(
+            node.candidate, destination,
+            cancelled=lambda: self._operation_cancelled(str(payload.get("operationId", ""))),
+        )
+        return {
+            "status": result.status, "reason": result.reason,
+            "outputPath": result.output_path,
+            "declaredSizeBytes": result.declared_size_bytes,
+            "availableBytes": result.available_bytes,
+            "unavailableBytes": result.unavailable_bytes,
+            "uncertainBytes": result.uncertain_bytes,
+            "intervals": [{
+                "logicalStart": item.logical_start, "sourceOffset": item.source_offset,
+                "length": item.length, "sha256": item.sha256,
+                "archivePath": item.archive_path, "attribution": item.attribution,
+            } for item in result.intervals],
+            "missingIntervals": [{
+                "logicalStart": item.logical_start, "sourceOffset": item.source_offset,
+                "length": item.length, "reason": item.reason,
+            } for item in result.missing_intervals],
+            "requestedSourceBytes": result.requested_source_bytes,
+            "returnedSourceBytes": result.returned_source_bytes,
+            "uniquePhysicalCoverageBytes": result.unique_physical_coverage_bytes,
+            "readOperations": result.read_operations,
+            "retainedBytesEstimate": result.retained_metadata_estimate_bytes
+                + result.retained_buffer_estimate_bytes,
+            "outputBytes": result.output_bytes,
+            "elapsedSeconds": result.elapsed_seconds,
+            "stopReason": result.stop_reason,
+            "completeOriginal": False,
+            "originalIntegrity": "unknown",
+        }
 
     def _scan_catalog(self, payload, emit):
         request = VolumeSelectionRequestDto.from_payload(payload)
@@ -284,7 +447,7 @@ class RecoveryCommandHandler:
             ),
             source_identity_validator=source_identity_is_current,
         )
-        ids_by_identity = self.session.set_catalog(outcome.snapshot)
+        ids_by_identity = self.session.set_catalog(outcome.snapshot, request.volume_id)
         return CatalogMapper.catalog(
             outcome.snapshot, ids_by_identity, outcome.validation_summary,
         ).to_dict()

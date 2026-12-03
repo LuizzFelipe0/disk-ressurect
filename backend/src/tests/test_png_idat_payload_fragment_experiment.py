@@ -1,8 +1,7 @@
-"""Bounded, test-only discovery of a split inside one PNG IDAT payload.
+"""Synthetic coverage for the bounded PNG IDAT payload reconstruction path.
 
-This experiment deliberately does not publish candidates to production. The
-fixture oracle (original bytes, SHA-256, actual cut and continuation location)
-is kept outside the search object and is consulted only after each search.
+Fixture oracles (original bytes, SHA-256, actual cut and continuation location)
+remain outside the production search and are consulted only after each search.
 """
 from __future__ import annotations
 
@@ -23,6 +22,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.carving.png_idat_fragment_reconstructor import PNGIDATFragmentReconstructor
+from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
+from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
+from infrastructure.recovery.extractor import Extractor
 from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
     PNGIDATPayloadFragmentReconstructor,
     PNGIDATPayloadSearchLimits as Limits,
@@ -30,6 +32,8 @@ from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
 from infrastructure.recovery.png_fragment_content_reader import PNGFragmentContentReferenceReader
 from infrastructure.disk.output_safety import OutputSafetyGuard
 from modules.catalog.entities import CatalogNode, RecoveryCatalog, RecoveryCatalogSnapshot
+from modules.catalog.dto import CarvingOptionsDto
+from modules.disk.entities import NTFSVolume
 from modules.recovery.entities import ContentReadError, RecoveryCandidate, RecoveryEvidence
 from modules.storage.entities import StorageSource
 from test_png_idat_fragment_reconstructor import MemoryDisk
@@ -182,6 +186,138 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
         self.assertLessEqual(result.combinations, 256)
         self.assertLessEqual(result.bytes_read, 32 * 1024 * 1024)
         self.assertLessEqual(result.retained_bytes_estimate, 16 * 1024 * 1024)
+
+    def test_opt_in_catalog_scan_publishes_and_extracts_payload_hypothesis(self):
+        fixture = _fragmented_fixture(tail_cluster=12)
+        source = StorageSource(
+            "synthetic-source-v1", "physical_disk", "Synthetic source",
+            fixture.source.size, 512, "7",
+        )
+        volume = NTFSVolume(
+            7, 1, 0, fixture.source.size, 512, CLUSTER, 1024, 0, 0, (),
+        )
+        builder = CatalogBuilder(
+            lambda _disk_number: fixture.source,
+            source_resolver=lambda _disk_number: source,
+        )
+        snapshot = builder.build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=fixture.eligible_ranges,
+            carving_options=CarvingOptionsDto(
+                enable_png_fragment_reconstruction=True,
+            ),
+        )
+        nodes = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and node.properties.get("fragmentReconstruction", {}).get("strategy")
+            == "single_idat_payload_split"
+        ]
+        self.assertEqual(1, len(nodes))
+        self.assertEqual("unknown", nodes[0].candidate.integrity_state)
+        self.assertEqual("search_exhausted", snapshot.content_carving_summary[
+            "pngPayloadFragmentReconstruction"]["stopReason"])
+        self.assertEqual(
+            "unique_structural_hypothesis_in_scope",
+            snapshot.content_carving_summary[
+                "pngPayloadFragmentReconstruction"]["classification"],
+        )
+
+        content_reader = NTFSContentReferenceReader(
+            lambda _source: fixture.source, builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes,
+            content_reader=content_reader,
+        )
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo, prefix=".phase7e-png-output-") as output:
+            self.assertEqual(1, extractor.extract(output, [nodes[0]]))
+            extracted_path = next(Path(output).rglob("*.png"))
+            extracted = extracted_path.read_bytes()
+        self.assertEqual(fixture.original, extracted)
+        self.assertEqual(fixture.expected_sha256, hashlib.sha256(extracted).hexdigest())
+
+    def test_payload_candidate_rereads_extents_and_rejects_changed_content(self):
+        fixture = _fragmented_fixture(tail_cluster=12)
+        source = StorageSource(
+            "synthetic-source-v1", "physical_disk", "Synthetic source",
+            fixture.source.size, 512, "7",
+        )
+        volume = NTFSVolume(
+            7, 1, 0, fixture.source.size, 512, CLUSTER, 1024, 0, 0, (),
+        )
+        builder = CatalogBuilder(
+            lambda _disk_number: fixture.source,
+            source_resolver=lambda _disk_number: source,
+        )
+        snapshot = builder.build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=fixture.eligible_ranges,
+            carving_options=CarvingOptionsDto(
+                enable_png_fragment_reconstruction=True,
+            ),
+        )
+        node = next(
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and node.properties.get("fragmentReconstruction", {}).get("strategy")
+            == "single_idat_payload_split"
+        )
+        self.assertIsNone(
+            builder.content_reference_store.resolve(
+                node.candidate.content_reference.reference_id,
+            )[2].record.resident_data,
+        )
+        changed = bytearray(fixture.source.data)
+        changed[fixture.actual_continuation + 32] ^= 0x01
+        fixture.source.data = bytes(changed)
+
+        content_reader = NTFSContentReferenceReader(
+            lambda _source: fixture.source, builder.content_reference_store,
+            lambda source_id: source_id == "synthetic-source-v1",
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes,
+            content_reader=content_reader,
+        )
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo, prefix=".phase7e-png-changed-") as output:
+            self.assertEqual(0, extractor.extract(output, [node]))
+            self.assertFalse(tuple(Path(output).rglob("*.png")))
+        self.assertEqual("content_mismatch", extractor.results[0].status)
+
+    def test_catalog_scan_propagates_cancellation_to_payload_search(self):
+        fixture = _fragmented_fixture(tail_cluster=12)
+        source = StorageSource(
+            "synthetic-source-v1", "physical_disk", "Synthetic source",
+            fixture.source.size, 512, "7",
+        )
+        volume = NTFSVolume(7, 1, 0, fixture.source.size, 512, CLUSTER, 1024, 0, 0, ())
+        snapshot = CatalogBuilder(
+            lambda _disk_number: fixture.source,
+            source_resolver=lambda _disk_number: source,
+        ).build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=fixture.eligible_ranges,
+            carving_options=CarvingOptionsDto(
+                enable_png_fragment_reconstruction=True,
+            ),
+            cancellation_requested=lambda: True,
+        )
+
+        result = snapshot.content_carving_summary["pngPayloadFragmentReconstruction"]
+        self.assertEqual("cancelled", result["stopReason"])
+        self.assertEqual("cancelled", result["classification"])
+        self.assertEqual(0, result["catalogCandidatesAdded"])
 
     def test_second_fragment_distance_is_discovered_without_oracle_offsets(self):
         fixture = _fragmented_fixture(tail_cluster=24)

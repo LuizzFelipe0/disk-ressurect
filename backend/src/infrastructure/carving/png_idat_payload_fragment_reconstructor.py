@@ -1,7 +1,7 @@
-"""Bounded internal search for one cluster-aligned cut inside a PNG IDAT payload.
+"""Bounded search for one cluster-aligned cut inside a PNG IDAT payload.
 
-The strategy returns structural hypotheses only. It is internal and is not
-wired into ordinary catalog discovery or publication.
+The opt-in catalog path may publish a completed unique structural hypothesis;
+the original file integrity remains unknown.
 """
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ class Hypothesis:
     search_classification: str
     search_complete: bool
     search_stop_reason: str
+    data: bytes = b""
     validation: str = "png_structure_hypothesis"
     integrity_state: str = "unknown"
 
@@ -365,6 +366,7 @@ class PNGIDATPayloadFragmentReconstructor:
                         candidate_sha256=hashlib.sha256(data).hexdigest(),
                         search_id=search_id, search_classification="pending",
                         search_complete=False, search_stop_reason="pending",
+                        data=data,
                     )
                     hypotheses.setdefault(bytes(data), hypothesis)
         except _BudgetStop as stop:

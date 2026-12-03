@@ -93,7 +93,9 @@ def serve(handler):
             emit({"id": request_id, "type": "error", "error": "Another disk operation is already running",
                 "errorType": "BusyError"})
             continue
-        if isinstance(request, dict) and request.get("operation") == "scan_catalog":
+        if isinstance(request, dict) and request.get("operation") in {
+            "scan_catalog", "expanded_discovery", "partial_export",
+        }:
             prepare_cancellation = getattr(handler, "prepare_cancellation", None)
             if callable(prepare_cancellation):
                 prepare_cancellation(request)

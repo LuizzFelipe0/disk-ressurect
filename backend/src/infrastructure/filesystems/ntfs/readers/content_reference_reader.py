@@ -2,15 +2,18 @@ from infrastructure.filesystems.ntfs.readers.file_content_reader import (
     FileContentError,
     NTFSFileContentReader,
 )
+from infrastructure.recovery.png_fragment_content_reader import PNGFragmentContentReferenceReader
 from modules.recovery.entities import ContentReadError
+from types import SimpleNamespace
 
 
 class NTFSContentReferenceReader:
     """Resolve an opaque candidate handle and stream NTFS data on demand."""
 
-    def __init__(self, reader_factory, reference_store):
+    def __init__(self, reader_factory, reference_store, identity_validator=None):
         self.reader_factory = reader_factory
         self.reference_store = reference_store
+        self.identity_validator = identity_validator
 
     def iter_chunks(self, reference):
         source, volume, file_node = self.reference_store.resolve(reference.reference_id)
@@ -21,6 +24,35 @@ class NTFSContentReferenceReader:
             validate_source = getattr(disk, "validate_source", None)
             if validate_source is not None and validate_source() != reference.source_id:
                 raise ValueError("Storage source changed since the catalog was built")
+            record = file_node.record
+            if record.fragment_source_ranges:
+                evidence = record.fragment_reconstruction_evidence or {}
+                validator = self.identity_validator
+                if validator is None:
+                    validator = lambda source_id: (
+                        source_id == reference.source_id
+                        and (validate_source is None or validate_source() == source_id)
+                    )
+                hypothesis = SimpleNamespace(
+                    source_identity=reference.source_id,
+                    search_complete=(evidence.get("searchComplete") is True),
+                    search_classification=evidence.get("searchClassification"),
+                    search_id=record.fragment_search_id,
+                    candidate_size_bytes=reference.size_bytes,
+                    candidate_sha256=reference.sha256,
+                    source_ranges=record.fragment_source_ranges,
+                )
+                fragment_reader = PNGFragmentContentReferenceReader(
+                    disk,
+                    reference.source_id,
+                    validator,
+                    (hypothesis,),
+                    volume_start=int(volume.partition_offset),
+                    volume_end=int(volume.partition_offset) + int(volume.partition_size),
+                    eligible_ranges=record.fragment_eligible_ranges,
+                )
+                yield from fragment_reader.iter_chunks(fragment_reader.reference_for(0))
+                return
             content_reader = NTFSFileContentReader(
                 disk,
                 volume.partition_offset,

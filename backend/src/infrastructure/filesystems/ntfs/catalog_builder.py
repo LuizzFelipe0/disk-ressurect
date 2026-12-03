@@ -45,7 +45,7 @@ class CarvedContentRecord:
     index: int
     offset: int
     name: str
-    resident_data: bytes
+    resident_data: bytes | None
     cluster_allocation_status: str = "free"
     sequence_number: int = 0
     is_valid: bool = True
@@ -55,6 +55,9 @@ class CarvedContentRecord:
     data_is_complete: bool = True
     data_runs: tuple = ()
     raw_data: bytes = b""
+    fragment_source_ranges: tuple[tuple[int, int], ...] = ()
+    fragment_eligible_ranges: tuple[tuple[int, int], ...] = ()
+    fragment_search_id: str = ""
     catalog_content_validation: str = "format_structure_match"
     catalog_content_validation_reason: str = (
         "Contiguous file structure and format markers passed validation"
@@ -62,9 +65,20 @@ class CarvedContentRecord:
     fragment_reconstruction_evidence: dict | None = None
 
     def __post_init__(self):
-        content = bytes(self.resident_data)
-        object.__setattr__(self, "resident_data", content)
-        object.__setattr__(self, "file_size", len(content))
+        if self.resident_data is not None:
+            content = bytes(self.resident_data)
+            object.__setattr__(self, "resident_data", content)
+            object.__setattr__(self, "file_size", len(content))
+        else:
+            object.__setattr__(self, "file_size", max(0, int(self.file_size)))
+        object.__setattr__(
+            self, "fragment_source_ranges",
+            tuple((int(start), int(end)) for start, end in self.fragment_source_ranges),
+        )
+        object.__setattr__(
+            self, "fragment_eligible_ranges",
+            tuple((int(start), int(end)) for start, end in self.fragment_eligible_ranges),
+        )
 
 
 class CatalogBuilder:
@@ -158,6 +172,7 @@ class CatalogBuilder:
               range_scope_key=None,
               range_start_index=0,
               candidate_restore_budget_bytes=None,
+              cancellation_requested=None,
               defer_content_reference_commit=False):
         source = None
         if getattr(volume, "source_id", None) and self.source_factory is not None:
@@ -280,6 +295,9 @@ class CatalogBuilder:
                             range_scope_key,
                             range_start_index,
                             candidate_restore_budget_bytes,
+                            source,
+                            volume,
+                            cancellation_requested,
                         )
                     )
                 nodes = builder.nodes
@@ -334,7 +352,13 @@ class CatalogBuilder:
             candidate = None
             if not is_directory:
                 resident_data = getattr(record, "resident_data", None)
-                digest = hashlib.sha256(bytes(resident_data)).hexdigest() if resident_data is not None else None
+                provenance = getattr(record, "fragment_reconstruction_evidence", None)
+                digest = (
+                    hashlib.sha256(bytes(resident_data)).hexdigest()
+                    if resident_data is not None else
+                    str(provenance.get("candidateSha256"))
+                    if isinstance(provenance, dict) and provenance.get("candidateSha256") else None
+                )
                 logical_identity = getattr(record, "original_path", None)
                 if not logical_identity and not self._is_generated_recovery_path(source_node.full_path):
                     logical_identity = source_node.full_path
@@ -367,7 +391,6 @@ class CatalogBuilder:
                 self.content_reference_store.register(
                     candidate_id, source, volume, source_node,
                 )
-                provenance = getattr(record, "fragment_reconstruction_evidence", None)
                 if fragment_reconstruction and isinstance(provenance, dict):
                     evidence = RecoveryEvidence(
                         "fragment_reconstruction",
@@ -511,7 +534,8 @@ class CatalogBuilder:
         png_scope_identity=None,
         raw_range_progress=None, range_page_progress=None,
         range_scope_key=None, range_start_index=0,
-        candidate_restore_budget_bytes=None,
+        candidate_restore_budget_bytes=None, source=None, volume=None,
+        cancellation_requested=None,
     ):
         """Run trusted and bounded low-confidence carving passes for one volume."""
         carver_options = {}
@@ -661,6 +685,7 @@ class CatalogBuilder:
                 ),
             )
         reconstruction_summary = None
+        payload_reconstruction_summary = None
         if reconstruction_enabled:
             reconstruction_index = png_recovery_progress.reconstruction_next_index
             reconstruction_batch = tuple(signature_offsets[
@@ -830,6 +855,20 @@ class CatalogBuilder:
                 status = (candidate.evidence or {}).get("hypothesisStatus", "unknown")
                 status_counts[status] = status_counts.get(status, 0) + 1
             reconstruction_summary["hypothesesByStatus"] = status_counts
+            payload_reconstruction_summary = self._reconstruct_png_payload_fragments(
+                disk, candidate_catalog, signature_offsets, ranges,
+                volume_start=volume_start, volume_end=volume_end,
+                cluster_size=cluster_size, source=source, volume=volume,
+                source_id=source_id,
+                cancelled=cancellation_requested,
+                ranges_complete=(
+                    not carving.scan_limit_reached
+                    and not carving.png_signature_set_truncated
+                    and not ranges_truncated
+                    and (carving.checkpoint is None
+                         or carving.checkpoint.range_index >= len(ranges))
+                ),
+            )
         budget_gib = options.scan_budget_gib if options is not None else 1
         retained_budget_mib = (
             getattr(options, "max_retained_mib", 128) if options is not None else 128
@@ -927,6 +966,8 @@ class CatalogBuilder:
             trusted_summary["pngFragmentReconstruction"] = reconstruction_summary
             if carving.png_signature_set_truncated:
                 trusted_summary["pngFragmentReconstruction"]["signatureSetTruncated"] = True
+        if payload_reconstruction_summary is not None:
+            trusted_summary["pngPayloadFragmentReconstruction"] = payload_reconstruction_summary
         raw_scan_complete = (
             not carving.scan_limit_reached
             and not carving.png_signature_set_truncated
@@ -1017,6 +1058,128 @@ class CatalogBuilder:
                 trusted_summary["sessionLimitReached"] = True
         return trusted_summary, low_confidence_summary, updated_png_recovery_progress
 
+    def _reconstruct_png_payload_fragments(
+        self, disk, candidate_catalog, signature_offsets, ranges, *,
+        volume_start, volume_end, cluster_size, source, volume, source_id,
+        ranges_complete, cancelled=None,
+    ):
+        """Run the accepted, single-cut PNG payload search on trusted scan ranges."""
+        from dataclasses import asdict
+        from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
+            PNGIDATPayloadFragmentReconstructor, PNGIDATPayloadSearchLimits,
+        )
+
+        summary = {
+            "enabled": True,
+            "strategy": "single_cluster_aligned_idat_payload_cut",
+            "status": "not_run",
+            "classification": "inconclusive_search",
+            "stopReason": "signature_discovery_incomplete",
+            "signaturesSeen": len(signature_offsets),
+            "cutsConsidered": 0,
+            "continuationOffsetsConsidered": 0,
+            "combinationsEvaluated": 0,
+            "candidateEvaluations": 0,
+            "constraintRejections": 0,
+            "structuralRejections": 0,
+            "structuralHypotheses": 0,
+            "catalogCandidatesAdded": 0,
+            "pendingCombinations": None,
+            "bytesRead": 0,
+            "uniqueBytesRead": 0,
+            "readOperations": 0,
+            "elapsedSeconds": 0.0,
+            "retainedBytesEstimate": 0,
+            "retainedMemoryDefinition": (
+                "Search frontier, candidate byte strings, hypotheses and metadata; not process RSS"
+            ),
+            "integrity": "unknown_without_independent_original_hash",
+        }
+        if not ranges_complete:
+            return summary
+        summary["stopReason"] = "no_png_signatures" if not signature_offsets else "search_pending"
+        if not signature_offsets:
+            summary["status"] = "complete"
+            summary["classification"] = "rejected"
+            summary["stopReason"] = "no_png_signatures"
+            summary["pendingCombinations"] = 0
+            return summary
+
+        def identity_is_current(expected_source_id):
+            try:
+                if expected_source_id != source_id:
+                    return False
+                if source.source_type == "physical_disk" and self.source_resolver is not None:
+                    return self.source_resolver(volume.disk_number).source_id == source_id
+                validate_source = getattr(disk, "validate_source", None)
+                return callable(validate_source) and validate_source() == source_id
+            except Exception:
+                return False
+
+        if not identity_is_current(source_id):
+            summary["stopReason"] = "source_identity_unavailable_or_changed"
+            summary["classification"] = "error"
+            summary["status"] = "stopped"
+            return summary
+
+        limits = PNGIDATPayloadSearchLimits()
+        result = PNGIDATPayloadFragmentReconstructor(
+            disk,
+            source_identity=source_id,
+            volume_start=volume_start,
+            volume_end=volume_end,
+            cluster_size=cluster_size,
+            identity_validator=identity_is_current,
+            limits=limits,
+            cancelled=cancelled or (lambda: False),
+        ).search(signature_offsets, ranges)
+        accepted = tuple(
+            CarvedContent(
+                offset=item.signature_offset,
+                extension=".png",
+                data=item.data,
+                strategy="png_fragment_reconstruction",
+                evidence={
+                    **item.evidence,
+                    "eligibleRanges": result.eligible_ranges,
+                },
+            )
+            for item in result.hypotheses
+            if result.classification == "unique_structural_hypothesis_in_scope"
+            and result.stop_reason == "search_exhausted"
+        )
+        candidates_added = candidate_catalog.add(
+            accepted,
+            ("Lost_Files_DeepScan", "PNGFragmentHypotheses"),
+            allocation_status="free",
+        )
+        summary.update({
+            "status": "complete" if result.stop_reason == "search_exhausted" else "stopped",
+            "classification": result.classification,
+            "stopReason": result.stop_reason,
+            "signaturesExamined": len(result.signature_offsets),
+            "cutsConsidered": result.cuts_considered,
+            "continuationOffsetsConsidered": result.continuation_offsets_considered,
+            "combinationsEvaluated": result.combinations,
+            "candidateEvaluations": result.candidate_evaluations,
+            "constraintRejections": result.constraint_rejections,
+            "structuralRejections": result.structural_rejections,
+            "structuralHypotheses": len(result.hypotheses),
+            "catalogCandidatesAdded": candidates_added,
+            "pendingCombinations": result.pending_combinations,
+            "bytesRead": result.bytes_read,
+            "uniqueBytesRead": result.unique_bytes_read,
+            "readOperations": result.read_operations,
+            "elapsedSeconds": result.elapsed_seconds,
+            "retainedBytesEstimate": result.retained_bytes_estimate,
+            "searchScope": (
+                "One cluster-aligned cut inside one IDAT payload and one continuation, "
+                "using observed signatures and the current trusted-free ranges"
+            ),
+            "limits": asdict(result.limits),
+        })
+        return summary
+
     def raw_png_recovery_results_are_current(self, source, snapshot, eligible_ranges,
                                              *, volume_start, volume_end):
         """Revalidate cached PNG evidence before reusing a completed session catalog."""
@@ -1076,7 +1239,10 @@ class CatalogBuilder:
                     or "fragment_reconstruction" not in candidate.discovery_methods):
                 continue
             evidence = node.properties.get("fragmentReconstruction") or {}
-            if evidence.get("strategy") != "aligned_complete_idat_chunks":
+            strategy = evidence.get("strategy")
+            if strategy not in {
+                "aligned_complete_idat_chunks", "single_idat_payload_split",
+            }:
                 source_changed = True
                 continue
             try:
@@ -1086,7 +1252,8 @@ class CatalogBuilder:
                 _, _, retained_node = self.content_reference_store.resolve(
                     reference.reference_id,
                 )
-                retained_data = bytes(retained_node.record.resident_data)
+                retained_value = retained_node.record.resident_data
+                retained_data = None if retained_value is None else bytes(retained_value)
                 source_ranges = tuple(
                     (int(start), int(end)) for start, end in evidence["sourceRanges"]
                 )
@@ -1140,7 +1307,8 @@ class CatalogBuilder:
                     raise OSError(f"Short PNG fragment source revalidation read at {start:#x}")
                 data_parts.append(part)
             data = b"".join(data_parts)
-            if (len(data) != reference.size_bytes or data != retained_data
+            if (len(data) != reference.size_bytes
+                    or (retained_data is not None and data != retained_data)
                     or hashlib.sha256(data).hexdigest() != reference.sha256):
                 source_changed = True
                 continue
@@ -1536,7 +1704,13 @@ class CarvedCandidateCatalog:
                 index=synthetic_id,
                 offset=offset,
                 name=name,
-                resident_data=content,
+                resident_data=(
+                    None
+                    if is_reconstructed
+                    and (candidate.evidence or {}).get("strategy") == "single_idat_payload_split"
+                    else content
+                ),
+                file_size=len(content),
                 cluster_allocation_status=candidate_allocation_status or "free",
                 catalog_content_validation=(
                     "fragment_structure_hypothesis" if is_reconstructed
@@ -1554,6 +1728,19 @@ class CarvedCandidateCatalog:
                 fragment_reconstruction_evidence=(
                     dict(candidate.evidence or {}) if is_reconstructed else None
                 ),
+                fragment_source_ranges=(
+                    tuple((int(start), int(end)) for start, end in
+                          (candidate.evidence or {}).get("sourceRanges", ()))
+                    if is_reconstructed and (candidate.evidence or {}).get("strategy")
+                    == "single_idat_payload_split" else ()
+                ),
+                fragment_eligible_ranges=(
+                    tuple((int(start), int(end)) for start, end in
+                          (candidate.evidence or {}).get("eligibleRanges", ()))
+                    if is_reconstructed and (candidate.evidence or {}).get("strategy")
+                    == "single_idat_payload_split" else ()
+                ),
+                fragment_search_id=str((candidate.evidence or {}).get("searchId", "")),
             )
             node = FileNode(record, is_orphaned=True, is_content_carved=True)
             node.is_fragment_reconstructed = is_reconstructed
@@ -1562,7 +1749,8 @@ class CarvedCandidateCatalog:
             self.builder.root_nodes.append(node)
             added += 1
             self.added_count += 1
-            self.retained_bytes += len(content)
+            if record.resident_data is not None:
+                self.retained_bytes += len(content)
         return added
 
 

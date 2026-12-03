@@ -62,6 +62,19 @@ class StorageService:
             raise ValueError("Storage source is no longer registered; select it again")
         return source
 
+    def is_source_current(self, source_id):
+        """Check a source ID against the current physical inventory or session image."""
+        source_id = str(source_id or "")
+        if source_id.startswith("raw-image:"):
+            try:
+                return self.get_source(source_id).source_id == source_id
+            except (KeyError, ValueError, OSError):
+                return False
+        try:
+            return any(source.source_id == source_id for source in self.list_sources())
+        except Exception:
+            return False
+
     def open_reader(self, source: StorageSource):
         if source.source_type == "physical_disk":
             current = self.get_physical_source(int(source.locator))
