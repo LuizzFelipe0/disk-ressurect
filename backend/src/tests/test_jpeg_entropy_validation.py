@@ -27,6 +27,8 @@ from test_jpeg_fragment_reconstruction_experiment import (
 )
 from infrastructure.formats.jpeg.entropy import (
     JPEGEntropyLimits,
+    _EntropyReader,
+    _ValidationStop,
     validate_baseline_jpeg,
 )
 from infrastructure.formats.jpeg import entropy as jpeg_entropy_module
@@ -93,6 +95,44 @@ def _stuffed_byte_fixture() -> bytes:
 
 
 class JPEGEntropyValidationTests(unittest.TestCase):
+    def test_bulk_bit_reads_match_the_bitwise_reader_at_boundaries(self):
+        cases = (
+            (b"\x96\xff\x00\x3c", 32, (3, 5, 7, 5, 1)),
+            (b"\xa5", 5, (3, 4)),
+            (b"\xff\xd9", 16, (9,)),
+            (b"\xff", 16, (1,)),
+            (b"\x00", 16, (9,)),
+        )
+        for data, bit_limit, requests in cases:
+            with self.subTest(data=data, bit_limit=bit_limit, requests=requests):
+                optimized = _EntropyReader(data, 0, bit_limit)
+                reference = _EntropyReader(data, 0, bit_limit)
+                for count in requests:
+                    try:
+                        optimized_value = optimized.read_bits(count)
+                        optimized_error = None
+                    except _ValidationStop as error:
+                        optimized_value = None
+                        optimized_error = (error.status, error.reason, error.offset)
+
+                    try:
+                        reference_value = 0
+                        for _ in range(count):
+                            reference_value = (reference_value << 1) | reference.read_bit()
+                        reference_error = None
+                    except _ValidationStop as error:
+                        reference_value = None
+                        reference_error = (error.status, error.reason, error.offset)
+
+                    self.assertEqual(optimized_value, reference_value)
+                    self.assertEqual(optimized_error, reference_error)
+                    self.assertEqual(
+                        (optimized.position, optimized.byte_value,
+                         optimized.bits_remaining, optimized.bits_read),
+                        (reference.position, reference.byte_value,
+                         reference.bits_remaining, reference.bits_read),
+                    )
+
     def test_prefix_lookup_matches_bitwise_reference(self):
         originals = (
             jpeg_fixture(seed=601, quality=82),

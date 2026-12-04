@@ -138,8 +138,24 @@ class _EntropyReader:
 
     def read_bits(self, count: int) -> int:
         value = 0
-        for _ in range(count):
-            value = (value << 1) | self.read_bit()
+        remaining = count
+        while remaining > 0:
+            if self.bits_read >= self.max_bits:
+                raise _ValidationStop(
+                    "resource_limited", "entropy_bit_limit", self.position,
+                )
+            if self.bits_remaining == 0:
+                self._load_byte()
+            consumed = min(
+                remaining, self.bits_remaining, self.max_bits - self.bits_read,
+            )
+            shift = self.bits_remaining - consumed
+            value = (value << consumed) | (
+                (self.byte_value >> shift) & ((1 << consumed) - 1)
+            )
+            self.bits_remaining -= consumed
+            self.bits_read += consumed
+            remaining -= consumed
         return value
 
     def peek_bits(self, count: int) -> int | None:
