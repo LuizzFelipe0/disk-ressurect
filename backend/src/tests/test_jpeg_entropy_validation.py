@@ -24,11 +24,11 @@ from test_jpeg_fragment_reconstruction_experiment import (
     similar_jpeg_fixtures,
     strict_jpeg_scan,
 )
-from infrastructure.formats.jpeg_entropy import (
+from infrastructure.formats.jpeg.entropy import (
     JPEGEntropyLimits,
     validate_baseline_jpeg,
 )
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 
 def _segment(marker: int, payload: bytes) -> bytes:

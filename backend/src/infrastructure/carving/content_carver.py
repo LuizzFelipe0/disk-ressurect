@@ -5,24 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Callable, Iterable
 
 from modules.deep_scan.entities import CarvedCandidateReference, CarvingCheckpoint
-from infrastructure.formats.additional import (
-    COMPOUND_FILE_SIGNATURE,
-    MAX_ISO_BMFF_BOXES,
-    RTF_SIGNATURE,
-    ZIP_END_OF_CENTRAL_DIRECTORY,
-    ZIP_LOCAL_FILE_HEADER,
-    is_plausible_office_local_header,
-    validate_additional_candidate,
+from infrastructure.formats.candidate_readers import candidate_extension, reader_for
+from infrastructure.formats.contracts import CandidateReadContext
+from infrastructure.formats.registry import (
+    EXTENSIONS_BY_FAMILY,
+    FORMAT_SIGNATURES,
+    FORMATS_BY_EXTENSION,
+    JPEG_SIGNATURE,
+    SIGNATURES_BY_EXTENSION,
+    SIGNATURE_OFFSETS,
+    format_for_family,
 )
-from infrastructure.formats.primary import (
-    jpeg_header_status,
-    valid_jpeg,
-    valid_pdf,
-)
-from infrastructure.formats.png_stream import PNGStreamValidator
 
 
 @dataclass(frozen=True)
@@ -84,55 +81,19 @@ class RawContentCarver:
     unallocated clusters reported by NTFS metadata.
     """
 
-    SIGNATURE = b"\xff\xd8\xff"
+    SIGNATURE = JPEG_SIGNATURE
     EXTENSION = ".jpg"
-    FORMAT_SIGNATURES = (
-        (".jpg", SIGNATURE),
-        (".png", b"\x89PNG\r\n\x1a\n"),
-        (".pdf", b"%PDF-"),
-        (".office_zip", ZIP_LOCAL_FILE_HEADER),
-        (".mp4", b"ftyp"),
-        (".rtf", RTF_SIGNATURE),
-        (".ole_cfb", COMPOUND_FILE_SIGNATURE),
-    )
-    SIGNATURE_OFFSETS = {".mp4": 4}
-    EXTENSIONS_BY_FAMILY = {
-        ".jpg": (".jpg",),
-        ".png": (".png",),
-        ".pdf": (".pdf",),
-        ".office_zip": (".docx", ".docm", ".xlsx", ".xlsm"),
-        ".mp4": (".mp4", ".mov"),
-        ".rtf": (".rtf",),
-        ".ole_cfb": (".doc", ".xls"),
-    }
-    SIGNATURES_BY_EXTENSION = {
-        ".jpg": SIGNATURE,
-        ".png": b"\x89PNG\r\n\x1a\n",
-        ".pdf": b"%PDF-",
-        ".docx": ZIP_LOCAL_FILE_HEADER,
-        ".docm": ZIP_LOCAL_FILE_HEADER,
-        ".xlsx": ZIP_LOCAL_FILE_HEADER,
-        ".xlsm": ZIP_LOCAL_FILE_HEADER,
-        ".mp4": b"ftyp",
-        ".mov": b"ftyp",
-        ".rtf": RTF_SIGNATURE,
-        ".doc": COMPOUND_FILE_SIGNATURE,
-        ".xls": COMPOUND_FILE_SIGNATURE,
-    }
-    FAMILY_BY_EXTENSION = {
-        ".jpg": ".jpg",
-        ".png": ".png",
-        ".pdf": ".pdf",
-        ".docx": ".office_zip",
-        ".docm": ".office_zip",
-        ".xlsx": ".office_zip",
-        ".xlsm": ".office_zip",
-        ".mp4": ".mp4",
-        ".mov": ".mp4",
-        ".rtf": ".rtf",
-        ".doc": ".ole_cfb",
-        ".xls": ".ole_cfb",
-    }
+    FORMAT_SIGNATURES = FORMAT_SIGNATURES
+    SIGNATURE_OFFSETS = SIGNATURE_OFFSETS
+    EXTENSIONS_BY_FAMILY = EXTENSIONS_BY_FAMILY
+    SIGNATURES_BY_EXTENSION = MappingProxyType({
+        extension: signatures[0][1]
+        for extension, signatures in SIGNATURES_BY_EXTENSION.items()
+    })
+    FAMILY_BY_EXTENSION = MappingProxyType({
+        extension: definition.family
+        for extension, definition in FORMATS_BY_EXTENSION.items()
+    })
     DEFAULT_CHUNK_SIZE = 1024 * 1024
     DEFAULT_MAX_SCAN_BYTES = 1024 * 1024 * 1024
     DEFAULT_MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -390,13 +351,11 @@ class RawContentCarver:
                             break
                         if digest not in seen_content:
                             seen_content.add(digest)
-                            if family in (".office_zip", ".mp4", ".rtf", ".ole_cfb"):
-                                candidate_result = validate_additional_candidate(candidate)
-                                if candidate_result is None:
-                                    continue
-                                extension = candidate_result.extension
-                            else:
-                                extension = family
+                            extension = candidate_extension(
+                                format_for_family(family).reader_id, family, candidate,
+                            )
+                            if extension is None:
+                                continue
                             files.append(CarvedContent(candidate_offset, extension, candidate))
                             retained_bytes += len(candidate)
                             pos = max(pos, candidate_offset - buffer_start + len(candidate))
@@ -737,168 +696,24 @@ class RawContentCarver:
 
     def _read_candidate(self, extension, offset, range_end, byte_budget):
         family = self.FAMILY_BY_EXTENSION.get(extension, extension)
-        if extension == ".jpg":
-            return self._read_jpeg(offset, range_end, byte_budget)
-        if extension == ".png":
-            return self._read_png(offset, range_end, byte_budget)
-        if extension == ".pdf":
-            return self._read_pdf(offset, range_end, byte_budget)
-        if family == ".office_zip":
-            return self._read_office_zip(offset, range_end, byte_budget)
-        if family == ".mp4":
-            return self._read_mp4(offset, range_end, byte_budget)
-        if family in (".rtf", ".ole_cfb"):
-            return self._read_structured_additional(offset, range_end, byte_budget, family)
-        return None, 0, None
-
-    def _read_structured_additional(self, offset, range_end, byte_budget, family):
-        """Read RTF or CFB until its structural parser can determine file length."""
-        content = bytearray()
-        cursor = offset
-        bytes_read = 0
-        while (cursor < range_end and len(content) < self.max_file_bytes
-               and bytes_read < byte_budget):
-            request_size = min(
-                self.chunk_size, range_end - cursor,
-                self.max_file_bytes - len(content), byte_budget - bytes_read,
-            )
-            if request_size <= 0:
-                break
-            data = bytes(self._read_candidate_source(cursor, request_size))
-            if len(data) != request_size:
-                raise OSError(
-                    f"Short {family} candidate read at {cursor:#x}: "
-                    f"received {len(data)} of {request_size} bytes"
-                )
-            content.extend(data)
-            cursor += request_size
-            bytes_read += request_size
-            candidate = validate_additional_candidate(content)
-            if (candidate is not None
-                    and candidate.extension in self.EXTENSIONS_BY_FAMILY[family]):
-                return bytes(content[:candidate.size_bytes]), bytes_read, None
-        if len(content) >= self.max_file_bytes:
-            return None, bytes_read, "file_size"
-        if bytes_read >= byte_budget:
-            return None, bytes_read, "candidate_budget"
-        return None, bytes_read, None
-
-    def _read_office_zip(self, offset, range_end, byte_budget):
-        """Read one bounded ZIP candidate; its family budget is shared by OOXML."""
-        if byte_budget < 30:
-            partial = self._read_candidate_bytes(offset, byte_budget, range_end, byte_budget)
-            if partial is None:
-                return None, 0, "candidate_budget"
-            return None, len(partial), "candidate_budget"
-        fixed_header = self._read_candidate_bytes(offset, 30, range_end, byte_budget)
-        if fixed_header is None:
-            return None, 0, "candidate_budget" if byte_budget < 30 else None
-        name_length = int.from_bytes(fixed_header[26:28], "little")
-        extra_length = int.from_bytes(fixed_header[28:30], "little")
-        variable_length = name_length + extra_length
-        bytes_read = len(fixed_header)
-        variable_header = self._read_candidate_bytes(
-            offset + bytes_read, variable_length, range_end, byte_budget - bytes_read,
+        definition = format_for_family(family)
+        if definition is None:
+            definition = FORMATS_BY_EXTENSION.get(extension)
+        if definition is None:
+            return None, 0, None
+        reader = reader_for(definition.reader_id)
+        if reader is None:
+            return None, 0, None
+        context = CandidateReadContext(
+            read_at=self._read_candidate_source,
+            read_bounded=self._read_candidate_bytes,
+            chunk_size=self.chunk_size,
+            max_file_bytes=self.max_file_bytes,
+            max_decoded_png_bytes=self.max_decoded_png_bytes,
         )
-        if variable_header is None:
-            return None, bytes_read, None
-        bytes_read += len(variable_header)
-        content = bytearray(fixed_header + variable_header)
-        if not is_plausible_office_local_header(content):
-            return None, bytes_read, None
-        cursor = offset + len(content)
-        while (cursor < range_end and len(content) < self.max_file_bytes
-               and bytes_read < byte_budget):
-            request_size = min(
-                self.chunk_size, range_end - cursor,
-                self.max_file_bytes - len(content), byte_budget - bytes_read,
-            )
-            if request_size <= 0:
-                break
-            data = bytes(self._read_candidate_source(cursor, request_size))
-            if len(data) != request_size:
-                raise OSError(
-                    f"Short OOXML candidate read at {cursor:#x}: {len(data)} of {request_size} bytes"
-                )
-            content.extend(data)
-            bytes_read += request_size
-            cursor += request_size
-            if ZIP_END_OF_CENTRAL_DIRECTORY in content[-(22 + 65535):]:
-                candidate = validate_additional_candidate(content)
-                if (candidate is not None
-                        and candidate.extension in self.EXTENSIONS_BY_FAMILY[".office_zip"]):
-                    return bytes(content[:candidate.size_bytes]), bytes_read, None
-        if len(content) >= self.max_file_bytes:
-            return None, bytes_read, "file_size"
-        if bytes_read >= byte_budget:
-            return None, bytes_read, "candidate_budget"
-        return None, bytes_read, None
-
-    def _read_mp4(self, offset, range_end, byte_budget):
-        """Read complete ISO-BMFF boxes; do not infer MP4 media decoding."""
-        content = bytearray()
-        cursor = offset
-        bytes_read = 0
-        saw_ftyp = saw_mdat = saw_movie_metadata = False
-        box_count = 0
-        while cursor < range_end and len(content) < self.max_file_bytes and bytes_read < byte_budget:
-            if bytes_read + 8 > byte_budget:
-                return None, bytes_read, "candidate_budget"
-            is_first_box = bytes_read == 0
-            header = self._read_candidate_bytes(cursor, 8, range_end, byte_budget - bytes_read)
-            if header is None:
-                return None, bytes_read, None
-            content.extend(header)
-            cursor += 8
-            bytes_read += 8
-            size32 = int.from_bytes(header[:4], "big")
-            header_size = 8
-            if size32 == 1:
-                if bytes_read + 8 > byte_budget:
-                    return None, bytes_read, "candidate_budget"
-                extended_size = self._read_candidate_bytes(cursor, 8, range_end, byte_budget - bytes_read)
-                if extended_size is None:
-                    return None, bytes_read, None
-                content.extend(extended_size)
-                cursor += 8
-                bytes_read += 8
-                box_size = int.from_bytes(extended_size, "big")
-                header_size = 16
-            elif size32 == 0:
-                # A zero-size box extends to an EOF the range does not encode.
-                return None, bytes_read, "file_size"
-            else:
-                box_size = size32
-            if box_size < header_size:
-                return None, bytes_read, None
-            box_type = header[4:8]
-            if is_first_box:
-                if box_type != b"ftyp" or box_size < 16 or (box_size - 16) % 4 != 0:
-                    return None, bytes_read, None
-                saw_ftyp = True
-            saw_mdat |= box_type == b"mdat"
-            saw_movie_metadata |= box_type in (b"moov", b"moof")
-            box_count += 1
-            if box_count > MAX_ISO_BMFF_BOXES:
-                return None, bytes_read, None
-            payload_size = box_size - header_size
-            if len(content) + payload_size > self.max_file_bytes:
-                return None, bytes_read, "file_size"
-            if bytes_read + payload_size > byte_budget:
-                return None, bytes_read, "candidate_budget"
-            payload = self._read_candidate_bytes(cursor, payload_size, range_end, byte_budget - bytes_read)
-            if payload is None:
-                return None, bytes_read, None
-            content.extend(payload)
-            cursor += payload_size
-            bytes_read += payload_size
-            if saw_ftyp and saw_mdat and saw_movie_metadata:
-                return bytes(content), bytes_read, None
-        if len(content) >= self.max_file_bytes:
-            return None, bytes_read, "file_size"
-        if bytes_read >= byte_budget:
-            return None, bytes_read, "candidate_budget"
-        return None, bytes_read, None
+        if definition.reader_id == "structured_additional":
+            return reader(context, offset, range_end, byte_budget, definition.family)
+        return reader(context, offset, range_end, byte_budget)
 
     def _read_candidate_bytes(self, offset, size, range_end, byte_budget):
         if (size < 0 or offset + size > range_end or size > byte_budget
@@ -932,91 +747,6 @@ class RawContentCarver:
         if overlap_end < read_end:
             parts.append(self.disk.read_at(overlap_end, read_end - overlap_end))
         return b"".join(parts)
-
-    def _read_jpeg(self, offset: int, range_end: int, byte_budget: int):
-        if offset < 0 or offset + len(self.SIGNATURE) > range_end:
-            return None, 0, None
-        content = bytearray()
-        cursor = offset
-        bytes_read = 0
-        eoi_search_position = 0
-        header_valid = False
-        while (cursor < range_end and len(content) < self.max_file_bytes
-               and bytes_read < byte_budget):
-            request_size = min(
-                min(self.chunk_size, 64 * 1024) if header_valid else 512,
-                range_end - cursor,
-                self.max_file_bytes - len(content),
-                byte_budget - bytes_read,
-            )
-            if request_size <= 0:
-                break
-            data = bytes(self._read_candidate_source(cursor, request_size))
-            if len(data) != request_size:
-                raise OSError(
-                    f"Short candidate read at {cursor:#x}: received {len(data)} of {request_size} bytes"
-                )
-            content.extend(data)
-            bytes_read += len(data)
-            header_status = jpeg_header_status(content)
-            if header_status is False:
-                return None, bytes_read, None
-            header_valid = header_status is True
-            while True:
-                marker = content.find(b"\xff\xd9", eoi_search_position)
-                if marker < 0:
-                    break
-                end = marker + 2
-                candidate = bytes(content[:end])
-                if valid_jpeg(candidate):
-                    return candidate, bytes_read, None
-                # EOI-like bytes may occur inside a length-delimited APP or
-                # other segment. Keep reading and test later marker positions.
-                eoi_search_position = marker + 2
-            cursor += request_size
-        if len(content) >= self.max_file_bytes:
-            return None, bytes_read, "file_size"
-        if bytes_read >= byte_budget:
-            return None, bytes_read, "candidate_budget"
-        return None, bytes_read, None
-
-    def _read_png(self, offset, range_end, byte_budget):
-        result = PNGStreamValidator(
-            self._read_candidate_source,
-            max_file_bytes=self.max_file_bytes,
-            max_decoded_png_bytes=self.max_decoded_png_bytes,
-        ).read_candidate(offset, range_end, byte_budget)
-        return result.data, result.bytes_read, result.stop_reason
-
-    def _read_pdf(self, offset, range_end, byte_budget):
-        content = bytearray()
-        cursor = offset
-        bytes_read = 0
-        while (cursor < range_end and len(content) < self.max_file_bytes
-               and bytes_read < byte_budget):
-            request_size = min(4096, self.chunk_size, range_end - cursor,
-                               self.max_file_bytes - len(content), byte_budget - bytes_read)
-            if request_size <= 0:
-                break
-            data = bytes(self._read_candidate_source(cursor, request_size))
-            if len(data) != request_size:
-                raise OSError(
-                    f"Short PDF candidate read at {cursor:#x}: {len(data)} of {request_size} bytes"
-                )
-            content.extend(data)
-            bytes_read += len(data)
-            cursor += request_size
-            marker = content.rfind(b"%%EOF")
-            if marker >= 0:
-                candidate_end = marker + len(b"%%EOF")
-                candidate = bytes(content[:candidate_end]).rstrip(b"\x00\t\n\x0c\r ")
-                if valid_pdf(candidate):
-                    return candidate, bytes_read, None
-        if len(content) >= self.max_file_bytes:
-            return None, bytes_read, "file_size"
-        if bytes_read >= byte_budget:
-            return None, bytes_read, "candidate_budget"
-        return None, bytes_read, None
 
     @staticmethod
     def _merge_ranges(ranges, disk_size):

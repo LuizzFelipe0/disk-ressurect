@@ -4,12 +4,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from infrastructure.formats.primary import (
-    jpeg_header_status,
-    png_decoded_size,
-    valid_jpeg,
-    valid_pdf,
-)
+from infrastructure.formats.jpeg.validator import jpeg_header_status, valid_jpeg
+from infrastructure.formats.pdf.validator import valid_pdf
+from infrastructure.formats.png.validator import png_decoded_size
 
 
 def jpeg():

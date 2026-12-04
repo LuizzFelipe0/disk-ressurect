@@ -1,14 +1,6 @@
-"""Pure structural checks for the primary contiguous carving formats.
-
-These functions do not perform disk I/O or manage scan budgets. Keeping the
-format rules here lets the carver focus on bounded reads and progress while
-the validators remain deterministic and easy to exercise with byte fixtures.
-"""
+"""Structural JPEG marker and header validation."""
 
 from __future__ import annotations
-
-import re
-
 
 JPEG_FRAME_MARKERS = {
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
@@ -68,99 +60,6 @@ def jpeg_header_status(data: bytes) -> bool | None:
             return True
         position = segment_end
     return None
-
-
-def png_decoded_size(width: int, height: int, bit_depth: int,
-                     color_type: int, interlace: int) -> int:
-    """Calculate the bounded decompressed scanline size, including Adam7."""
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
-    bits_per_pixel = channels * bit_depth
-    if not interlace:
-        return ((width * bits_per_pixel + 7) // 8 + 1) * height
-
-    passes = (
-        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
-        (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
-    )
-    total = 0
-    for x_start, y_start, x_step, y_step in passes:
-        pass_width = max(0, (width - x_start + x_step - 1) // x_step)
-        pass_height = max(0, (height - y_start + y_step - 1) // y_step)
-        if pass_width and pass_height:
-            row_bytes = (pass_width * bits_per_pixel + 7) // 8
-            total += (row_bytes + 1) * pass_height
-    return total
-
-
-def valid_pdf(data: bytes) -> bool:
-    """Accept PDFs with a bounded classic xref table and required trailer refs."""
-    if not data.startswith(b"%PDF-") or not re.search(rb"%PDF-[0-9]\.[0-9]", data[:16]):
-        return False
-    eof = data.rfind(b"%%EOF")
-    if eof < 0:
-        return False
-    startxref = list(re.finditer(rb"startxref\s+(\d+)\s*$", data[:eof]))
-    if not startxref:
-        return False
-    xref_offset = int(startxref[-1].group(1))
-    if xref_offset < 0 or xref_offset >= eof:
-        return False
-    return valid_classic_xref(data[xref_offset:eof], xref_offset)
-
-
-def valid_classic_xref(data: bytes, xref_offset: int) -> bool:
-    """Validate classic xref subsections and the trailer's required references.
-
-    Xref streams are conservatively rejected because validating their
-    compressed entry table requires a separate bounded decoder.
-    """
-    lines = data.splitlines()
-    if not lines or lines[0].strip() != b"xref":
-        return False
-
-    index = 1
-    maximum_object_number = 0
-    while index < len(lines):
-        line = lines[index].strip()
-        index += 1
-        if not line:
-            continue
-        if line == b"trailer":
-            dictionary_lines = []
-            while index < len(lines):
-                dictionary_lines.append(lines[index])
-                index += 1
-                if b">>" in lines[index - 1]:
-                    break
-            dictionary = b"\n".join(dictionary_lines)
-            size_match = re.search(rb"/Size\s+(\d+)\b", dictionary)
-            root_match = re.search(rb"/Root\s+(\d+)\s+(\d+)\s+R\b", dictionary)
-            if (not size_match or not root_match or b"<<" not in dictionary
-                    or b">>" not in dictionary):
-                return False
-            size = int(size_match.group(1))
-            root_number, root_generation = map(int, root_match.groups())
-            return (size > maximum_object_number and 0 < root_number < size
-                    and root_generation <= 65535)
-
-        subsection = re.fullmatch(rb"(\d+)\s+(\d+)", line)
-        if not subsection:
-            return False
-        first, count = map(int, subsection.groups())
-        if count <= 0 or first + count > 10_000_000:
-            return False
-        maximum_object_number = max(maximum_object_number, first + count - 1)
-        for _ in range(count):
-            if index >= len(lines):
-                return False
-            entry = re.fullmatch(rb"\s*(\d{10})\s+(\d{5})\s+([nf])\s*", lines[index])
-            index += 1
-            if not entry:
-                return False
-            offset, generation = int(entry.group(1)), int(entry.group(2))
-            if generation > 65535 or (entry.group(3) == b"n" and offset >= xref_offset):
-                return False
-    return False
 
 
 def valid_jpeg(data: bytes) -> bool:

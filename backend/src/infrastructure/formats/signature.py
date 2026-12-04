@@ -2,33 +2,18 @@ import zlib
 import zipfile
 
 from modules.catalog.entities import SUPPORTED_CATALOG_EXTENSIONS
+from infrastructure.formats.registry import (
+    OLE_SIGNATURE as REGISTRY_OLE_SIGNATURE,
+    SIGNATURES_BY_EXTENSION,
+    ZIP_SIGNATURE as REGISTRY_ZIP_SIGNATURE,
+    format_for_extension,
+)
 
 
 class FileSignatureValidator:
-    ZIP_SIGNATURE = b"PK\x03\x04"
-    OLE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
-    PDF_HEADER_WINDOW = 1024
-    ZIP_DOCUMENT_MEMBERS = {
-        ".docx": "word/document.xml",
-        ".docm": "word/document.xml",
-        ".xlsx": "xl/workbook.xml",
-        ".xlsm": "xl/workbook.xml",
-    }
-    SIGNATURES = {
-        ".jpg": ((0, b"\xFF\xD8\xFF"),),
-        ".jpeg": ((0, b"\xFF\xD8\xFF"),),
-        ".mov": ((4, b"ftyp"),),
-        ".png": ((0, b"\x89PNG\r\n\x1a\n"),),
-        ".pdf": ((0, b"%PDF-"),),
-        ".doc": ((0, OLE_SIGNATURE),),
-        ".xls": ((0, OLE_SIGNATURE),),
-        ".docx": ((0, ZIP_SIGNATURE), (0, OLE_SIGNATURE)),
-        ".docm": ((0, ZIP_SIGNATURE), (0, OLE_SIGNATURE)),
-        ".xlsx": ((0, ZIP_SIGNATURE), (0, OLE_SIGNATURE)),
-        ".xlsm": ((0, ZIP_SIGNATURE), (0, OLE_SIGNATURE)),
-        ".rtf": ((0, b"{\\rtf"),),
-        ".mp4": ((4, b"ftyp"),),
-    }
+    ZIP_SIGNATURE = REGISTRY_ZIP_SIGNATURE
+    OLE_SIGNATURE = REGISTRY_OLE_SIGNATURE
+    SIGNATURES = SIGNATURES_BY_EXTENSION
 
     @classmethod
     def supported_extensions(cls):
@@ -36,20 +21,27 @@ class FileSignatureValidator:
 
     @classmethod
     def header_window(cls, extension):
-        return cls.PDF_HEADER_WINDOW if extension == ".pdf" else 8
+        definition = format_for_extension(extension)
+        return definition.header_window if definition is not None else 8
 
     @classmethod
     def matches(cls, extension, header):
         signatures = cls.SIGNATURES.get(extension)
         if not signatures:
             return True
-        if extension == ".pdf":
-            return any(signature in header[:cls.PDF_HEADER_WINDOW] for _, signature in signatures)
+        definition = format_for_extension(extension)
+        if definition is not None and definition.search_header_signature:
+            return any(signature in header[:definition.header_window] for _, signature in signatures)
         return any(header[offset:offset + len(signature)] == signature for offset, signature in signatures)
 
     @classmethod
     def validate_container(cls, path, extension, header):
-        required_member = cls.ZIP_DOCUMENT_MEMBERS.get(extension)
+        definition = format_for_extension(extension)
+        required_member = (
+            next((member for item_extension, member in definition.container_members
+                  if item_extension == extension), None)
+            if definition is not None else None
+        )
         if required_member is None or header.startswith(cls.OLE_SIGNATURE):
             return ""
         try:

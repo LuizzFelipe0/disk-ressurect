@@ -83,6 +83,37 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             CatalogService.supported_extensions(),
         )
 
+    def test_static_format_registry_covers_catalog_aliases_and_reader_strategies(self):
+        from infrastructure.formats.candidate_readers import READERS
+        from infrastructure.formats.registry import (
+            FORMAT_DEFINITIONS,
+            FORMATS_BY_EXTENSION,
+            format_for_extension,
+        )
+        from infrastructure.formats.signature import FileSignatureValidator
+        from modules.catalog.entities import SUPPORTED_CATALOG_EXTENSIONS
+
+        self.assertEqual(set(SUPPORTED_CATALOG_EXTENSIONS), set(FORMATS_BY_EXTENSION))
+        self.assertEqual(format_for_extension(".jpg"), format_for_extension(".jpeg"))
+        self.assertEqual(format_for_extension(".mp4"), format_for_extension(".mov"))
+        self.assertEqual(set(FORMATS_BY_EXTENSION), set(FileSignatureValidator.SIGNATURES))
+        self.assertTrue(all(item.reader_id in READERS for item in FORMAT_DEFINITIONS))
+        self.assertFalse(FORMATS_BY_EXTENSION[".jpg"].reconstruction_opt_in)
+        self.assertTrue(FORMATS_BY_EXTENSION[".png"].reconstruction_opt_in)
+        self.assertIn("three_extent", FORMATS_BY_EXTENSION[".jpg"].reconstruction_strategies)
+
+    def test_raw_carver_stays_a_coordinator_without_jpeg_reconstruction_dependency(self):
+        carver_path = SRC_ROOT / "infrastructure" / "carving" / "content_carver.py"
+        tree = ast.parse(carver_path.read_text(encoding="utf-8"), filename=str(carver_path))
+        imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imports.append(node.module)
+            elif isinstance(node, ast.Import):
+                imports.extend(alias.name for alias in node.names)
+        self.assertFalse(any("jpeg_" in target and "reconstruct" in target for target in imports))
+        self.assertNotIn("infrastructure.formats.additional", imports)
+
     def test_format_validators_do_not_import_discovery_or_filesystem_adapters(self):
         violations = []
         formats_root = SRC_ROOT / "infrastructure" / "formats"

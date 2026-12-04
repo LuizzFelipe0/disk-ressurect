@@ -6,10 +6,9 @@ from dataclasses import dataclass
 from typing import Callable
 import zlib
 
-from infrastructure.formats.primary import png_decoded_size
+from infrastructure.formats.png.validator import png_decoded_size
+from infrastructure.formats.registry import PNG_SIGNATURE
 
-
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 @dataclass(frozen=True)

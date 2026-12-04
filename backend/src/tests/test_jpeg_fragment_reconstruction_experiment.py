@@ -16,7 +16,7 @@ import warnings
 from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from infrastructure.carving.content_carver import RawContentCarver
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 ALIGNMENT = 4096
 PAIR_LIMIT = 64
@@ -215,7 +215,7 @@ def _carve_contiguous_jpeg(data):
         size=len(data)
         def read_at(self,offset,size): return data[offset:offset+size]
     carver=RawContentCarver(Reader(),max_file_bytes=max(1,len(data)))
-    return carver._read_jpeg(0,len(data),max(1,len(data)*2))[0]
+    return carver._read_candidate(".jpg", 0,len(data),max(1,len(data)*2))[0]
 
 
 class JpegFragmentDiscovery:

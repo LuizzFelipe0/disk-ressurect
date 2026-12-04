@@ -146,7 +146,7 @@ def _png_valid(data: bytes) -> bytes | None:
 
     carver = RawContentCarver(Reader(), max_file_bytes=max(1, len(data)),
                               max_decoded_png_bytes=4 * 1024 * 1024)
-    return carver._read_png(0, len(data), len(data) * 2)[0]
+    return carver._read_candidate(".png", 0, len(data), len(data) * 2)[0]
 
 
 class PNGProgressiveSearch:

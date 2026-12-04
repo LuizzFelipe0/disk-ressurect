@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 import time
 from typing import Callable, Literal, Protocol
 
-from infrastructure.formats.jpeg_entropy import (
+from infrastructure.formats.jpeg.entropy import (
     JPEGEntropyLimits,
     JPEGEntropyValidationResult,
     advance_baseline_jpeg_checkpoint,
@@ -19,7 +19,7 @@ from infrastructure.formats.jpeg_entropy import (
     validate_baseline_jpeg,
     validate_baseline_jpeg_from_checkpoint,
 )
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 
 JPEGReconstructionStatus = Literal[

@@ -16,7 +16,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from infrastructure.carving.content_carver import RawContentCarver
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 
 MAX_INPUT_BYTES = 2 * 1024 * 1024

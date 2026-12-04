@@ -23,7 +23,7 @@ from infrastructure.carving.jpeg_fragment_reconstructor import (
     JPEGFragmentReconstructor,
     JPEGReconstructionLimits,
 )
-from infrastructure.formats import jpeg_entropy as jpeg_entropy_module
+from infrastructure.formats.jpeg import entropy as jpeg_entropy_module
 
 
 CLUSTER = 4096

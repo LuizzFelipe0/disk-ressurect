@@ -11,7 +11,7 @@ import json
 import time
 import zlib
 
-from infrastructure.formats.png_stream import PNGStreamValidator
+from infrastructure.formats.png.stream import PNGStreamValidator
 
 
 PNG = b"\x89PNG\r\n\x1a\n"

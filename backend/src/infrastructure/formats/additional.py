@@ -12,21 +12,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-
-ZIP_LOCAL_FILE_HEADER = b"PK\x03\x04"
-ZIP_END_OF_CENTRAL_DIRECTORY = b"PK\x05\x06"
-ISO_BMFF_FILE_TYPE = b"ftyp"
-RTF_SIGNATURE = b"{\\rtf"
-COMPOUND_FILE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
-
-# The range scanner can use these offset-aware signatures to seed a candidate.
-# ZIP local headers are ambiguous until their central directory is inspected.
-ADDITIONAL_SIGNATURES = (
-    ("ooxml", ZIP_LOCAL_FILE_HEADER, 0),
-    ("iso_bmff", ISO_BMFF_FILE_TYPE, 4),
-    ("rtf", RTF_SIGNATURE, 0),
-    ("ole_compound", COMPOUND_FILE_SIGNATURE, 0),
+from infrastructure.formats.registry import (
+    ADDITIONAL_SIGNATURES,
+    COMPOUND_FILE_SIGNATURE,
+    ISO_BMFF_FILE_TYPE as REGISTRY_ISO_BMFF_FILE_TYPE,
+    RTF_SIGNATURE,
+    ZIP_SIGNATURE,
 )
+
+ZIP_LOCAL_FILE_HEADER = ZIP_SIGNATURE
+ZIP_END_OF_CENTRAL_DIRECTORY = b"PK\x05\x06"
+ISO_BMFF_FILE_TYPE = REGISTRY_ISO_BMFF_FILE_TYPE
 
 MAX_ZIP_ENTRIES = 4096
 MAX_ISO_BMFF_BOXES = 65536

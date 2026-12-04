@@ -7,7 +7,7 @@ from infrastructure.carving.jpeg_fragment_reconstructor import (
     JPEGFragmentReconstructor,
     JPEGReconstructionLimits,
 )
-from infrastructure.formats.jpeg_entropy import JPEGEntropyLimits
+from infrastructure.formats.jpeg.entropy import JPEGEntropyLimits
 from test_jpeg_bifragment_reconstruction import (
     CLUSTER,
     MemorySource,
@@ -225,7 +225,7 @@ class JPEGThreeExtentReconstructionTests(unittest.TestCase):
         )
         source_data.extend(foreign_tail)
         # This control is meaningful only if both complete streams pass the existing strict validator.
-        from infrastructure.formats.jpeg_entropy import validate_baseline_jpeg
+        from infrastructure.formats.jpeg.entropy import validate_baseline_jpeg
         self.assertEqual(validate_baseline_jpeg(original).status, "valid")
         self.assertEqual(validate_baseline_jpeg(prefix + middle + foreign_tail).status, "valid")
         result = _run_three(bytes(source_data))

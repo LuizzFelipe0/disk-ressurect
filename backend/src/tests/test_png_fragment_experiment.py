@@ -22,7 +22,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from infrastructure.carving.content_carver import RawContentCarver
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -249,7 +249,7 @@ class PNGFragmentExperiment:
                         max_candidate_read_bytes_per_format=self.limits.max_bytes_read,
                         max_decoded_png_bytes=self.limits.max_candidate_bytes,
                     )
-                    candidate, _validator_bytes_read, limit_reason = carver._read_png(
+                    candidate, _validator_bytes_read, limit_reason = carver._read_candidate(".png",
                         0,
                         validation_reader.size,
                         self.limits.max_bytes_read - accounting.bytes_read,
@@ -378,7 +378,7 @@ def _validate_png_contiguous(data, *, chunk_bytes=SIMULATED_READ_CHUNK_BYTES):
         max_file_bytes=max(1, len(data)),
         max_decoded_png_bytes=max(1, len(data)),
     )
-    candidate, _bytes_read, _limit = carver._read_png(0, len(data), len(data) * 2)
+    candidate, _bytes_read, _limit = carver._read_candidate(".png", 0, len(data), len(data) * 2)
     return candidate
 
 
@@ -460,7 +460,7 @@ class PNGFragmentExperimentTests(unittest.TestCase):
             max_decoded_png_bytes=len(image),
         )
 
-        candidate, _bytes_read, _limit = carver._read_png(0, len(image), len(image) * 2)
+        candidate, _bytes_read, _limit = carver._read_candidate(".png", 0, len(image), len(image) * 2)
 
         self.assertEqual(candidate, image)
         self.assertGreater(accounting.chunk_boundaries_crossed, 0)

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import unittest
 
-from infrastructure.formats.jpeg_entropy import (
+from infrastructure.formats.jpeg.entropy import (
     advance_baseline_jpeg_checkpoint,
     capture_baseline_jpeg_checkpoint,
     validate_baseline_jpeg,

@@ -27,7 +27,7 @@ from test_jpeg_fragment_reconstruction_experiment import (
     strict_jpeg_scan,
 )
 from infrastructure.carving.content_carver import RawContentCarver
-from infrastructure.formats.primary import valid_jpeg
+from infrastructure.formats.jpeg.validator import valid_jpeg
 
 PAIR_LIMIT = 256
 READ_LIMIT = 32 * 1024 * 1024

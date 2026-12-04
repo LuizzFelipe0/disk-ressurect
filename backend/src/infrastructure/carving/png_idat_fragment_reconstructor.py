@@ -12,7 +12,8 @@ import hashlib
 import time
 import zlib
 
-from infrastructure.carving.content_carver import CarvedContent, RawContentCarver
+from infrastructure.carving.content_carver import CarvedContent
+from infrastructure.formats.png.stream import PNGStreamValidator
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -468,17 +469,13 @@ class PNGIDATFragmentReconstructor:
 
     @staticmethod
     def _validate_png(data):
-        class MemoryReader:
-            size = len(data)
-            def read_at(self, offset, size):
-                return data[offset:offset + size]
-        carver = RawContentCarver(
-            MemoryReader(), max_file_bytes=len(data),
-            max_decoded_png_bytes=PNGIDATFragmentReconstructor.PNG_DECODED_BYTES,
-        )
         try:
-            result, _, _ = carver._read_png(0, len(data), len(data) * 2)
-            return result == data
+            result = PNGStreamValidator(
+                lambda offset, size: data[offset:offset + size],
+                max_file_bytes=len(data),
+                max_decoded_png_bytes=PNGIDATFragmentReconstructor.PNG_DECODED_BYTES,
+            ).read_candidate(0, len(data), len(data) * 2)
+            return result.data == data
         except (OSError, ValueError, TypeError, OverflowError, zlib.error):
             return False
 
