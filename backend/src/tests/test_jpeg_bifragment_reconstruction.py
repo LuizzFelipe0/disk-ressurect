@@ -19,8 +19,8 @@ from test_jpeg_fragment_reconstruction_experiment import (
     decode_jpeg,
     jpeg_fixture,
 )
-from infrastructure.carving.jpeg_bifragment_reconstructor import (
-    JPEGBifragmentReconstructor,
+from infrastructure.carving.jpeg_fragment_reconstructor import (
+    JPEGFragmentReconstructor,
     JPEGReconstructionLimits,
 )
 from infrastructure.formats import jpeg_entropy as jpeg_entropy_module
@@ -71,15 +71,16 @@ def _split_reverse(original: bytes, *, cut: int = CLUSTER * 2):
 
 
 def _search(source, signature, eligible_ranges, **options):
+    use_resumable_checkpoints = options.pop("use_resumable_checkpoints", True)
     limits = options.pop("limits", JPEGReconstructionLimits(
-        max_candidate_pairs=PAIR_LIMIT,
+        max_candidate_work_units=PAIR_LIMIT,
         max_source_bytes=READ_LIMIT,
         max_read_operations=4096,
         max_candidate_bytes=CANDIDATE_LIMIT,
         max_seconds=TIME_LIMIT,
         max_retained_bytes=MEMORY_LIMIT,
     ))
-    operation = JPEGBifragmentReconstructor(
+    operation = JPEGFragmentReconstructor(
         source,
         source_identity="synthetic-volume",
         volume_start=0,
@@ -88,7 +89,11 @@ def _search(source, signature, eligible_ranges, **options):
         limits=limits,
         **options,
     )
-    return operation.reconstruct(signature_offset=signature, eligible_ranges=eligible_ranges)
+    return operation.reconstruct(
+        signature_offset=signature,
+        eligible_ranges=eligible_ranges,
+        use_resumable_checkpoints=use_resumable_checkpoints,
+    )
 
 
 def _jpeg_fixture(*, width: int, height: int, seed: int, quality: int,
@@ -253,6 +258,47 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         self.assertIn(hashlib.sha256(foreign).digest(), hypothesis_hashes)
         self.assertGreater(result.pending_candidate_pairs, 0)
 
+    def test_resumable_search_matches_full_replay_and_reduces_repeated_work(self):
+        from test_jpeg_fragment_reconstruction_experiment import similar_jpeg_fixtures
+
+        original, foreign = similar_jpeg_fixtures(quality=88)
+        cut = CLUSTER
+        data = bytearray(original[:cut])
+        first = CLUSTER * 2
+        data.extend(b"\xa5" * (first - len(data)))
+        data.extend(original[cut:])
+        data.extend(b"\x5a" * ((CLUSTER - (len(data) % CLUSTER)) % CLUSTER))
+        data.extend(foreign[cut:])
+        source_bytes = bytes(data)
+
+        replay = _search(
+            MemorySource(source_bytes), 0, ((0, len(source_bytes)),),
+            use_resumable_checkpoints=False,
+        )
+        resumed = _search(
+            MemorySource(source_bytes), 0, ((0, len(source_bytes)),),
+            use_resumable_checkpoints=True,
+        )
+        self.assertEqual((resumed.status, resumed.stop_reason),
+                         (replay.status, replay.stop_reason))
+        self.assertEqual(
+            [(item.data, item.validation.status, item.validation.reason) for item in resumed.hypotheses],
+            [(item.data, item.validation.status, item.validation.reason) for item in replay.hypotheses],
+        )
+        self.assertEqual(resumed.candidate_pairs_attempted, replay.candidate_pairs_attempted)
+        self.assertEqual(resumed.candidate_pairs_completed, replay.candidate_pairs_completed)
+        self.assertEqual(resumed.pending_candidate_pairs, replay.pending_candidate_pairs)
+        self.assertEqual(resumed.candidate_eoi_alternatives, replay.candidate_eoi_alternatives)
+        self.assertEqual(resumed.full_validation_calls, replay.full_validation_calls)
+        self.assertEqual(resumed.resumed_validations, replay.full_replay_validations)
+        self.assertLess(resumed.entropy_bits_processed, replay.entropy_bits_processed)
+        self.assertLess(resumed.entropy_prefix_bytes_processed,
+                        replay.entropy_prefix_bytes_processed)
+        self.assertLess(resumed.requested_bytes, replay.requested_bytes)
+        self.assertLess(resumed.source_read_operations, replay.source_read_operations)
+        self.assertGreater(resumed.checkpoint_state_bytes_estimate, 0)
+        self.assertEqual(replay.checkpoint_state_bytes_estimate, 0)
+
     def test_cluster_boundary_inside_scan_with_nonzero_signature_offset(self):
         original = jpeg_fixture(seed=992, quality=86)
         signature = 37
@@ -334,12 +380,14 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         fragmented, _ = _split_forward(original)
         source = MemorySource(fragmented)
         bounded = _search(source, 0, ((0, len(fragmented)),), limits=JPEGReconstructionLimits(
-            max_candidate_pairs=1, max_source_bytes=READ_LIMIT, max_read_operations=4096,
+            max_candidate_work_units=1, max_source_bytes=READ_LIMIT, max_read_operations=4096,
             max_candidate_bytes=CANDIDATE_LIMIT, max_seconds=TIME_LIMIT,
             max_retained_bytes=MEMORY_LIMIT,
         ))
         self.assertEqual(bounded.status, "resource_limited")
-        self.assertEqual(bounded.stop_reason, "candidate_pair_limit")
+        self.assertEqual(bounded.stop_reason, "candidate_work_limit")
+        self.assertEqual(bounded.candidate_pairs_attempted, 0)
+        self.assertEqual(bounded.checkpoint_builds, 1)
         self.assertGreater(bounded.pending_candidate_pairs, 0)
         cancelled = _search(source, 0, ((0, len(fragmented)),), cancelled=lambda: True)
         self.assertEqual(cancelled.status, "cancelled")
@@ -384,11 +432,11 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
 
     def test_cut_discovery_has_a_separate_bound_for_unrealistic_geometry(self):
         source = MemorySource(b"x" * 9000)
-        operation = JPEGBifragmentReconstructor(
+        operation = JPEGFragmentReconstructor(
             source, source_identity=source.identity, volume_start=0,
             volume_end=source.size, cluster_size=1,
             limits=JPEGReconstructionLimits(
-                max_candidate_pairs=PAIR_LIMIT, max_source_bytes=READ_LIMIT,
+                max_candidate_work_units=PAIR_LIMIT, max_source_bytes=READ_LIMIT,
                 max_read_operations=4096, max_candidate_bytes=9000,
                 max_seconds=TIME_LIMIT, max_retained_bytes=MEMORY_LIMIT,
             ),

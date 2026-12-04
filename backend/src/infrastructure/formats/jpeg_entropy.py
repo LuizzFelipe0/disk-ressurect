@@ -8,6 +8,7 @@ prove that structurally valid bytes came from a particular original image.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import time
 from typing import Callable, Literal
 
@@ -41,6 +42,8 @@ class JPEGEntropyValidationResult:
     expected_mcus: int | None
     restart_markers: int
     elapsed_seconds: float
+    entropy_bits_read: int = 0
+    entropy_bits_processed: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,45 @@ class _FrameComponent:
     horizontal_sampling: int
     vertical_sampling: int
     quantization_table: int
+
+
+@dataclass(frozen=True)
+class JPEGEntropyCheckpoint:
+    """Immutable state at the last fully decoded MCU before a byte boundary."""
+
+    source_identity: str
+    prefix_length: int
+    prefix_digest: bytes
+    entropy_position: int
+    entropy_byte_value: int
+    entropy_bits_remaining: int
+    entropy_bits_read: int
+    validated_mcus: int
+    expected_mcus: int
+    restart_markers: int
+    expected_restart: int
+    predictors: tuple[tuple[int, int], ...]
+    frame_components: tuple[tuple[int, _FrameComponent], ...]
+    quantization_tables: tuple[int, ...]
+    huffman_tables: tuple[
+        tuple[tuple[int, int], tuple[tuple[tuple[int, int], int], ...]], ...
+    ]
+    restart_interval: int
+    frame_size: tuple[int, int]
+    scan_components: tuple[tuple[_FrameComponent, int, int], ...]
+
+    @property
+    def estimated_state_bytes(self) -> int:
+        """Bounded approximation of retained Python state, not process RSS."""
+        return (
+            256
+            + len(self.prefix_digest)
+            + 16 * len(self.predictors)
+            + 32 * len(self.frame_components)
+            + 16 * len(self.quantization_tables)
+            + 24 * sum(len(symbols) for _, symbols in self.huffman_tables)
+            + 32 * len(self.scan_components)
+        )
 
 
 class _ValidationStop(Exception):
@@ -123,6 +165,10 @@ class _BaselineJPEGValidator:
         limits: JPEGEntropyLimits,
         monotonic: Callable[[], float],
         cancelled: Callable[[], bool] | None,
+        *,
+        checkpoint_before_offset: int | None = None,
+        source_identity: str | None = None,
+        resume_checkpoint: JPEGEntropyCheckpoint | None = None,
     ):
         self.data = data
         self.limits = limits
@@ -139,6 +185,13 @@ class _BaselineJPEGValidator:
         self.restart_interval = 0
         self.frame_size: tuple[int, int] | None = None
         self.entropy: _EntropyReader | None = None
+        self.checkpoint_before_offset = checkpoint_before_offset
+        self.source_identity = source_identity
+        self.resume_checkpoint = resume_checkpoint
+        self.checkpoint: JPEGEntropyCheckpoint | None = None
+        self.start_entropy_bits = (
+            resume_checkpoint.entropy_bits_read if resume_checkpoint is not None else 0
+        )
 
     def run(self) -> JPEGEntropyValidationResult:
         try:
@@ -226,10 +279,28 @@ class _BaselineJPEGValidator:
             self._stop("resource_limited", "mcu_limit", payload_start)
 
         self.position += 0  # SOS segment was already consumed by _read_segment.
-        self.entropy = _EntropyReader(self.data, self.position, self.limits.max_entropy_bits)
         predictors = {component_id: 0 for component_id in self.frame_components}
         expected_restart = 0
-        for mcu_index in range(self.expected_mcus):
+        first_mcu = 0
+        if self.resume_checkpoint is None:
+            self.entropy = _EntropyReader(self.data, self.position, self.limits.max_entropy_bits)
+        else:
+            checkpoint = self.resume_checkpoint
+            if not self._checkpoint_matches_scan(checkpoint, scan_components):
+                self._stop("invalid", "checkpoint_state_mismatch", self.position)
+            self.entropy = _EntropyReader(self.data, checkpoint.entropy_position,
+                                          self.limits.max_entropy_bits)
+            self.entropy.byte_value = checkpoint.entropy_byte_value
+            self.entropy.bits_remaining = checkpoint.entropy_bits_remaining
+            self.entropy.bits_read = checkpoint.entropy_bits_read
+            self.validated_mcus = checkpoint.validated_mcus
+            self.restart_markers = checkpoint.restart_markers
+            predictors = dict(checkpoint.predictors)
+            expected_restart = checkpoint.expected_restart
+            first_mcu = checkpoint.validated_mcus
+
+        self._save_checkpoint(predictors, expected_restart, scan_components)
+        for mcu_index in range(first_mcu, self.expected_mcus):
             if mcu_index % max(1, self.limits.check_interval_mcus) == 0:
                 self._check_limits()
             for component, dc_table, ac_table in scan_components:
@@ -250,6 +321,7 @@ class _BaselineJPEGValidator:
                 self.restart_markers += 1
                 expected_restart = (expected_restart + 1) % 8
                 predictors = {component_id: 0 for component_id in predictors}
+            self._save_checkpoint(predictors, expected_restart, scan_components)
 
         self._check_limits()
         self.entropy.align_to_byte()
@@ -263,6 +335,55 @@ class _BaselineJPEGValidator:
         if marker == 0xDA:
             self._stop("unsupported", "multiple_or_partial_scans", marker_offset)
         self._stop("unsupported", "marker_after_complete_scan", marker_offset)
+
+    def _checkpoint_matches_scan(self, checkpoint, scan_components) -> bool:
+        table_state = tuple(
+            (key, tuple(sorted(table.symbols_by_code.items())))
+            for key, table in sorted(self.huffman_tables.items())
+        )
+        return (
+            checkpoint.expected_mcus == self.expected_mcus
+            and checkpoint.validated_mcus <= checkpoint.expected_mcus
+            and checkpoint.entropy_bits_remaining in range(8)
+            and checkpoint.entropy_position <= checkpoint.prefix_length
+            and checkpoint.restart_interval == self.restart_interval
+            and checkpoint.frame_size == self.frame_size
+            and checkpoint.frame_components == tuple(sorted(self.frame_components.items()))
+            and checkpoint.quantization_tables == tuple(sorted(self.quantization_tables))
+            and checkpoint.huffman_tables == table_state
+            and checkpoint.scan_components == tuple(scan_components)
+            and set(dict(checkpoint.predictors)) == set(self.frame_components)
+        )
+
+    def _save_checkpoint(self, predictors, expected_restart, scan_components) -> None:
+        if (self.checkpoint_before_offset is None or self.source_identity is None
+                or self.entropy is None or self.entropy.position > self.checkpoint_before_offset):
+            return
+        prefix_length = min(self.checkpoint_before_offset, len(self.data))
+        table_state = tuple(
+            (key, tuple(sorted(table.symbols_by_code.items())))
+            for key, table in sorted(self.huffman_tables.items())
+        )
+        self.checkpoint = JPEGEntropyCheckpoint(
+            source_identity=self.source_identity,
+            prefix_length=prefix_length,
+            prefix_digest=hashlib.sha256(self.data[:prefix_length]).digest(),
+            entropy_position=self.entropy.position,
+            entropy_byte_value=self.entropy.byte_value,
+            entropy_bits_remaining=self.entropy.bits_remaining,
+            entropy_bits_read=self.entropy.bits_read,
+            validated_mcus=self.validated_mcus,
+            expected_mcus=self.expected_mcus or 0,
+            restart_markers=self.restart_markers,
+            expected_restart=expected_restart,
+            predictors=tuple(sorted(predictors.items())),
+            frame_components=tuple(sorted(self.frame_components.items())),
+            quantization_tables=tuple(sorted(self.quantization_tables)),
+            huffman_tables=table_state,
+            restart_interval=self.restart_interval,
+            frame_size=self.frame_size or (0, 0),
+            scan_components=tuple(scan_components),
+        )
 
     def _decode_block(self, dc_table_id: int, ac_table_id: int) -> int:
         assert self.entropy is not None
@@ -491,6 +612,11 @@ class _BaselineJPEGValidator:
             expected_mcus=self.expected_mcus,
             restart_markers=self.restart_markers,
             elapsed_seconds=max(0.0, self.monotonic() - self.started),
+            entropy_bits_read=self.entropy.bits_read if self.entropy is not None else 0,
+            entropy_bits_processed=(
+                max(0, self.entropy.bits_read - self.start_entropy_bits)
+                if self.entropy is not None else 0
+            ),
         )
 
 
@@ -512,3 +638,106 @@ def validate_baseline_jpeg(
             "resource_limited", "input_byte_limit", 0, 0, None, 0, None, 0, 0.0,
         )
     return _BaselineJPEGValidator(data, limits, monotonic, cancelled).run()
+
+
+def capture_baseline_jpeg_checkpoint(
+    data: bytes,
+    *,
+    checkpoint_before_offset: int,
+    source_identity: str,
+    limits: JPEGEntropyLimits = JPEGEntropyLimits(),
+    monotonic: Callable[[], float] = time.monotonic,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[JPEGEntropyCheckpoint | None, JPEGEntropyValidationResult]:
+    """Capture the last complete-MCU state before an available prefix boundary.
+
+    The returned validation commonly reports ``incomplete`` because the input
+    ends at the physical cut. The checkpoint is safe to resume: its entropy
+    reader position never advances beyond the supplied prefix, and an
+    unfinished block is replayed from the prior complete MCU.
+    """
+    if not source_identity:
+        raise ValueError("source identity is required")
+    if not 0 <= checkpoint_before_offset <= len(data):
+        raise ValueError("checkpoint boundary is outside prefix bytes")
+    if len(data) > limits.max_input_bytes:
+        result = JPEGEntropyValidationResult(
+            "resource_limited", "input_byte_limit", 0, 0, None, 0, None, 0, 0.0,
+        )
+        return None, result
+    validator = _BaselineJPEGValidator(
+        data, limits, monotonic, cancelled,
+        checkpoint_before_offset=checkpoint_before_offset,
+        source_identity=source_identity,
+    )
+    result = validator.run()
+    return validator.checkpoint, result
+
+
+def validate_baseline_jpeg_from_checkpoint(
+    data: bytes,
+    checkpoint: JPEGEntropyCheckpoint,
+    *,
+    source_identity: str,
+    limits: JPEGEntropyLimits = JPEGEntropyLimits(),
+    monotonic: Callable[[], float] = time.monotonic,
+    cancelled: Callable[[], bool] | None = None,
+) -> JPEGEntropyValidationResult:
+    """Resume one candidate using an immutable, source-scoped MCU checkpoint."""
+    checkpoint_error = _checkpoint_error(data, checkpoint, source_identity, limits)
+    if checkpoint_error is not None:
+        return checkpoint_error
+    return _BaselineJPEGValidator(
+        data, limits, monotonic, cancelled, resume_checkpoint=checkpoint,
+        source_identity=source_identity,
+    ).run()
+
+
+def advance_baseline_jpeg_checkpoint(
+    data: bytes,
+    checkpoint: JPEGEntropyCheckpoint,
+    *,
+    checkpoint_before_offset: int,
+    source_identity: str,
+    limits: JPEGEntropyLimits = JPEGEntropyLimits(),
+    monotonic: Callable[[], float] = time.monotonic,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[JPEGEntropyCheckpoint | None, JPEGEntropyValidationResult]:
+    """Advance a checkpoint through a complete middle extent, retaining safe state."""
+    checkpoint_error = _checkpoint_error(data, checkpoint, source_identity, limits)
+    if checkpoint_error is not None:
+        return None, checkpoint_error
+    if not checkpoint.prefix_length <= checkpoint_before_offset <= len(data):
+        raise ValueError("advanced checkpoint boundary is outside candidate bytes")
+    validator = _BaselineJPEGValidator(
+        data, limits, monotonic, cancelled,
+        checkpoint_before_offset=checkpoint_before_offset,
+        source_identity=source_identity,
+        resume_checkpoint=checkpoint,
+    )
+    result = validator.run()
+    return validator.checkpoint, result
+
+
+def _checkpoint_error(
+    data: bytes,
+    checkpoint: JPEGEntropyCheckpoint,
+    source_identity: str,
+    limits: JPEGEntropyLimits,
+) -> JPEGEntropyValidationResult | None:
+    if len(data) > limits.max_input_bytes:
+        return JPEGEntropyValidationResult(
+            "resource_limited", "input_byte_limit", 0, 0, None, 0, None, 0, 0.0,
+        )
+    if checkpoint.source_identity != source_identity:
+        return JPEGEntropyValidationResult(
+            "invalid", "checkpoint_source_mismatch", 0, 0, 0, 0,
+            checkpoint.expected_mcus, 0, 0.0,
+        )
+    if (checkpoint.prefix_length > len(data)
+            or hashlib.sha256(data[:checkpoint.prefix_length]).digest() != checkpoint.prefix_digest):
+        return JPEGEntropyValidationResult(
+            "invalid", "checkpoint_prefix_mismatch", 0, 0, 0, 0,
+            checkpoint.expected_mcus, 0, 0.0,
+        )
+    return None
