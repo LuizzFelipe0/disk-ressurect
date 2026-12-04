@@ -271,6 +271,8 @@ class JPEGFragmentReconstructor:
                         raise _SearchStop
                 for range_start, range_end in ranges:
                     first_start = self._align_up(range_start)
+                    previous_tail_start: int | None = None
+                    previous_tail: bytes | None = None
                     for continuation in range(first_start, range_end, self.cluster_size):
                         if counters["work_units"] >= self.limits.max_candidate_work_units:
                             stop_reason = "candidate_work_limit"
@@ -311,13 +313,33 @@ class JPEGFragmentReconstructor:
                             if len(pair_prefix) != prefix_length:
                                 stop_reason = "read_error"
                                 raise _SearchStop
-                        tail = self._read(continuation, tail_capacity, counters, read_spans)
-                        if len(tail) != tail_capacity:
-                            stop_reason = "read_error"
-                            raise _SearchStop
                         checkpoint_bytes = (
                             checkpoint.estimated_state_bytes if checkpoint is not None else 0
                         )
+                        previous_tail_bytes = len(previous_tail) if previous_tail else 0
+                        requested_before_tail = counters["requested"]
+                        tail = self._read_continuation_tail(
+                            continuation, tail_capacity,
+                            previous_tail_start, previous_tail,
+                            counters, read_spans,
+                        )
+                        if previous_tail_bytes:
+                            transition_peak = (
+                                counters["retained"] + len(pair_prefix)
+                                + checkpoint_bytes + previous_tail_bytes + len(tail)
+                                + counters["requested"] - requested_before_tail
+                            )
+                            counters["peak_transient"] = max(
+                                counters["peak_transient"], transition_peak,
+                            )
+                            if transition_peak > self.limits.max_retained_bytes:
+                                stop_reason = "retained_memory_limit"
+                                raise _SearchStop
+                        if len(tail) != tail_capacity:
+                            stop_reason = "read_error"
+                            raise _SearchStop
+                        previous_tail_start = continuation
+                        previous_tail = tail
                         transient = len(pair_prefix) + len(tail)
                         counters["peak_transient"] = max(
                             counters["peak_transient"],
@@ -979,6 +1001,36 @@ class JPEGFragmentReconstructor:
         if data:
             read_spans.append((offset, offset + len(data)))
         return data
+
+    def _read_continuation_tail(
+        self,
+        offset: int,
+        size: int,
+        previous_start: int | None,
+        previous_data: bytes | None,
+        counters: dict[str, int],
+        read_spans: list[tuple[int, int]],
+    ) -> bytes:
+        """Reuse the overlapping suffix of the previous aligned source window."""
+        if self._identity() != self.source_identity:
+            raise _SearchStop("source_identity_changed")
+        if previous_start is None or previous_data is None:
+            return self._read(offset, size, counters, read_spans)
+        advance = offset - previous_start
+        if advance < 0 or advance > len(previous_data):
+            return self._read(offset, size, counters, read_spans)
+
+        overlap = min(size, len(previous_data) - advance)
+        missing = size - overlap
+        if not missing:
+            return bytes(memoryview(previous_data)[advance:advance + overlap])
+
+        extension = self._read(
+            previous_start + len(previous_data), missing, counters, read_spans,
+        )
+        return b"".join((
+            memoryview(previous_data)[advance:advance + overlap], extension,
+        ))
 
     def _record_entropy_state(self, counters, validation, live_buffer_bytes) -> bool:
         state_bytes = validation.huffman_prefix_table_bytes_estimate

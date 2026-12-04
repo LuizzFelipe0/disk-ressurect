@@ -121,6 +121,31 @@ def _grayscale_jpeg_fixture(*, width: int, height: int, seed: int, quality: int)
 
 
 class JPEGBifragmentReconstructionTests(unittest.TestCase):
+    def test_overlapping_continuation_reads_reuse_source_bytes_within_budget(self):
+        source = MemorySource(bytes(range(256)) * 64)
+        operation = JPEGFragmentReconstructor(
+            source,
+            source_identity=source.identity,
+            volume_start=0,
+            volume_end=source.size,
+            cluster_size=CLUSTER,
+        )
+        counters = {"operations": 0, "requested": 0, "returned": 0}
+        spans = []
+
+        first = operation._read_continuation_tail(
+            CLUSTER, CLUSTER * 2, None, None, counters, spans,
+        )
+        second = operation._read_continuation_tail(
+            CLUSTER * 2, CLUSTER * 2, CLUSTER, first, counters, spans,
+        )
+
+        self.assertEqual(first, source.data[CLUSTER:CLUSTER * 3])
+        self.assertEqual(second, source.data[CLUSTER * 2:CLUSTER * 4])
+        self.assertEqual(counters["requested"], CLUSTER * 3)
+        self.assertEqual(counters["operations"], 2)
+        self.assertEqual(spans, [(CLUSTER, CLUSTER * 3), (CLUSTER * 3, CLUSTER * 4)])
+
     def test_contiguous_original_remains_an_exact_carving_control(self):
         original = jpeg_fixture(seed=122, quality=85)
         self.assertEqual(_carve_contiguous_jpeg(original), original)
@@ -449,7 +474,13 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         self.assertIn(original_sha256, observed_hashes)
         self.assertEqual(larger_result.status, "resource_limited")
         self.assertIn(larger_result.stop_reason,
-                      {"source_read_byte_limit", "time_limit"})
+                      {
+                          "source_read_byte_limit", "time_limit",
+                          "entropy_validation_time_limit",
+                      })
+        self.assertLess(larger_result.requested_bytes, 8_888_748)
+        self.assertGreater(larger_result.candidate_pairs_attempted, 21)
+        self.assertGreater(larger_result.resumed_validations, 8)
         self.assertLessEqual(larger_result.requested_bytes, larger_limits.max_source_bytes)
         self.assertLessEqual(larger_result.source_read_operations,
                              larger_limits.max_read_operations)
