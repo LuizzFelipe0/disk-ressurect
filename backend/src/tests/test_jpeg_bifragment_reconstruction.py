@@ -23,6 +23,7 @@ from infrastructure.carving.jpeg_fragment_reconstructor import (
     JPEGFragmentReconstructor,
     JPEGReconstructionLimits,
 )
+from infrastructure.formats.jpeg.entropy import JPEGEntropyLimits
 from infrastructure.formats.jpeg import entropy as jpeg_entropy_module
 
 
@@ -251,7 +252,16 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         second = len(data)
         data.extend(foreign[cut:])
         source = MemorySource(bytes(data))
-        result = _search(source, 0, ((0, len(data)),))
+        # Give this fixture enough test-only budget to reach both competing streams.
+        limits = JPEGReconstructionLimits(
+            max_candidate_work_units=1024,
+            max_source_bytes=READ_LIMIT,
+            max_read_operations=4096,
+            max_candidate_bytes=CANDIDATE_LIMIT,
+            max_seconds=60.0,
+            max_retained_bytes=MEMORY_LIMIT,
+        )
+        result = _search(source, 0, ((0, len(data)),), limits=limits)
         self.assertEqual(result.status, "ambiguous")
         hypothesis_hashes = {hashlib.sha256(item.data).digest() for item in result.hypotheses}
         self.assertIn(hashlib.sha256(original).digest(), hypothesis_hashes)
@@ -270,14 +280,25 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         data.extend(b"\x5a" * ((CLUSTER - (len(data) % CLUSTER)) % CLUSTER))
         data.extend(foreign[cut:])
         source_bytes = bytes(data)
+        # Avoid a work-limit stop so both implementations compare the same search scope.
+        comparison_limits = JPEGReconstructionLimits(
+            max_candidate_work_units=1024,
+            max_source_bytes=READ_LIMIT,
+            max_read_operations=4096,
+            max_candidate_bytes=CANDIDATE_LIMIT,
+            max_seconds=60.0,
+            max_retained_bytes=MEMORY_LIMIT,
+        )
 
         replay = _search(
             MemorySource(source_bytes), 0, ((0, len(source_bytes)),),
             use_resumable_checkpoints=False,
+            limits=comparison_limits,
         )
         resumed = _search(
             MemorySource(source_bytes), 0, ((0, len(source_bytes)),),
             use_resumable_checkpoints=True,
+            limits=comparison_limits,
         )
         self.assertEqual((resumed.status, resumed.stop_reason),
                          (replay.status, replay.stop_reason))
@@ -374,6 +395,74 @@ class JPEGBifragmentReconstructionTests(unittest.TestCase):
         self.assertEqual(result.hypotheses, ())
         self.assertLessEqual(result.requested_bytes, READ_LIMIT)
         self.assertLessEqual(result.peak_transient_bytes_estimate, MEMORY_LIMIT)
+
+    def test_bounded_larger_search_can_surface_exact_hypothesis_but_not_uniqueness(self):
+        original = _jpeg_fixture(
+            width=2000, height=1500, seed=202702, quality=82, subsampling=2,
+        )
+        self.assertGreater(len(original), CANDIDATE_LIMIT)
+        self.assertEqual(decode_jpeg(original)[0], "JPEG")
+
+        # These fixture-only positions build the source; neither is passed to the search.
+        fixture_cut = CLUSTER
+        eligible_continuation_start = 4 * 1024 * 1024
+        fixture_continuation = eligible_continuation_start + CLUSTER
+        physical = bytearray(original[:fixture_cut])
+        physical.extend(b"\xa5" * (fixture_continuation - len(physical)))
+        physical.extend(original[fixture_cut:])
+        source_bytes = bytes(physical)
+        eligible_ranges = (
+            (0, 16 * CLUSTER),
+            (eligible_continuation_start, len(source_bytes)),
+        )
+
+        default_result = _search(
+            MemorySource(source_bytes), 0, eligible_ranges,
+        )
+        self.assertEqual((default_result.status, default_result.stop_reason),
+                         ("resource_limited", "candidate_byte_limit"))
+        self.assertFalse(default_result.hypotheses)
+
+        larger_limits = JPEGReconstructionLimits(
+            max_candidate_work_units=1024,
+            max_source_bytes=10 * 1024 * 1024,
+            max_read_operations=128,
+            max_candidate_bytes=4 * 1024 * 1024,
+            max_seconds=30.0,
+            max_retained_bytes=64 * 1024 * 1024,
+        )
+        larger_result = _search(
+            MemorySource(source_bytes), 0, eligible_ranges,
+            limits=larger_limits,
+            entropy_limits=JPEGEntropyLimits(
+                max_input_bytes=4 * 1024 * 1024,
+                max_dimension=8192,
+                max_mcus=500_000,
+                max_entropy_bits=96_000_000,
+                max_seconds=30.0,
+            ),
+        )
+
+        original_sha256 = hashlib.sha256(original).digest()
+        observed_hashes = [hashlib.sha256(item.data).digest()
+                           for item in larger_result.hypotheses]
+        self.assertIn(original_sha256, observed_hashes)
+        self.assertEqual(larger_result.status, "resource_limited")
+        self.assertIn(larger_result.stop_reason,
+                      {"source_read_byte_limit", "time_limit"})
+        self.assertLessEqual(larger_result.requested_bytes, larger_limits.max_source_bytes)
+        self.assertLessEqual(larger_result.source_read_operations,
+                             larger_limits.max_read_operations)
+        self.assertLessEqual(larger_result.peak_transient_bytes_estimate,
+                             larger_limits.max_retained_bytes)
+        self.assertGreater(larger_result.entropy_state_bytes_estimate, 0)
+        self.assertEqual(larger_result.hypotheses[0].historical_integrity, "unknown")
+
+        contiguous = _carve_contiguous_jpeg(source_bytes)
+        self.assertFalse(
+            contiguous is not None
+            and hashlib.sha256(contiguous).digest() == original_sha256,
+        )
 
     def test_resource_stop_and_cancellation_are_not_reported_as_unique(self):
         original = jpeg_fixture(seed=105, quality=80)

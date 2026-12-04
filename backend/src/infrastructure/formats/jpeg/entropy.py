@@ -17,6 +17,8 @@ JPEGValidationStatus = Literal[
     "valid", "invalid", "incomplete", "unsupported", "resource_limited", "cancelled",
 ]
 
+_USE_HUFFMAN_PREFIX_LOOKUP = True
+
 
 @dataclass(frozen=True)
 class JPEGEntropyLimits:
@@ -44,11 +46,21 @@ class JPEGEntropyValidationResult:
     elapsed_seconds: float
     entropy_bits_read: int = 0
     entropy_bits_processed: int = 0
+    huffman_prefix_table_bytes_estimate: int = 0
 
 
 @dataclass(frozen=True)
 class _HuffmanTable:
     symbols_by_code: dict[tuple[int, int], int]
+    symbols_by_prefix: tuple[tuple[int, int] | None, ...]
+
+    @property
+    def prefix_table_bytes_estimate(self) -> int:
+        """Approximate added tuple and short-code storage, not process RSS."""
+        if not self.symbols_by_prefix:
+            return 0
+        short_codes = len({entry for entry in self.symbols_by_prefix if entry is not None})
+        return 40 + (8 * len(self.symbols_by_prefix)) + (56 * short_codes)
 
 
 @dataclass(frozen=True)
@@ -129,6 +141,47 @@ class _EntropyReader:
         for _ in range(count):
             value = (value << 1) | self.read_bit()
         return value
+
+    def peek_bits(self, count: int) -> int | None:
+        """Return the next bits without consuming them, or None at a marker."""
+        if count <= 0:
+            return 0
+        if self.bits_remaining >= count:
+            return (self.byte_value >> (self.bits_remaining - count)) & ((1 << count) - 1)
+
+        available = self.bits_remaining
+        value = self.byte_value & ((1 << available) - 1) if available else 0
+        position = self.position
+        while available < count:
+            if position >= len(self.data):
+                return None
+            byte = self.data[position]
+            if byte == 0xFF:
+                if position + 1 >= len(self.data) or self.data[position + 1] != 0x00:
+                    return None
+                position += 2
+            else:
+                position += 1
+
+            take = min(8, count - available)
+            value = (value << take) | (byte >> (8 - take))
+            available += take
+        return value
+
+    def consume_bits(self, count: int) -> None:
+        """Consume bits in byte-sized steps while preserving the bit budget."""
+        available = max(0, self.max_bits - self.bits_read)
+        to_consume = min(count, available)
+        remaining = to_consume
+        while remaining:
+            if self.bits_remaining == 0:
+                self._load_byte()
+            consumed = min(remaining, self.bits_remaining)
+            self.bits_remaining -= consumed
+            self.bits_read += consumed
+            remaining -= consumed
+        if to_consume < count:
+            raise _ValidationStop("resource_limited", "entropy_bit_limit", self.position)
 
     def _load_byte(self) -> None:
         if self.position >= len(self.data):
@@ -416,6 +469,15 @@ class _BaselineJPEGValidator:
 
     def _decode_symbol(self, table: _HuffmanTable) -> int:
         assert self.entropy is not None
+        if _USE_HUFFMAN_PREFIX_LOOKUP:
+            prefix = self.entropy.peek_bits(8)
+            if prefix is not None:
+                fast_symbol = table.symbols_by_prefix[prefix]
+                if fast_symbol is not None:
+                    symbol, code_length = fast_symbol
+                    self.entropy.consume_bits(code_length)
+                    return symbol
+
         code = 0
         for code_length in range(1, 17):
             code = (code << 1) | self.entropy.read_bit()
@@ -538,7 +600,20 @@ class _BaselineJPEGValidator:
             retained_symbols += symbol_count
             if retained_symbols > self.limits.max_huffman_symbols:
                 self._stop("resource_limited", "huffman_state_limit", payload_start + cursor)
-            self.huffman_tables[(table_class, table_id)] = _HuffmanTable(by_code)
+            fast_symbols: tuple[tuple[int, int] | None, ...] = ()
+            if _USE_HUFFMAN_PREFIX_LOOKUP:
+                prefix_table: list[tuple[int, int] | None] = [None] * 256
+                for (code_length, code), symbol in by_code.items():
+                    if code_length > 8:
+                        continue
+                    prefix_start = code << (8 - code_length)
+                    prefix_count = 1 << (8 - code_length)
+                    for prefix in range(prefix_start, prefix_start + prefix_count):
+                        prefix_table[prefix] = (symbol, code_length)
+                fast_symbols = tuple(prefix_table)
+            self.huffman_tables[(table_class, table_id)] = _HuffmanTable(
+                by_code, fast_symbols,
+            )
 
     def _read_marker(self) -> tuple[int, int]:
         start = self.position
@@ -616,6 +691,10 @@ class _BaselineJPEGValidator:
             entropy_bits_processed=(
                 max(0, self.entropy.bits_read - self.start_entropy_bits)
                 if self.entropy is not None else 0
+            ),
+            huffman_prefix_table_bytes_estimate=sum(
+                table.prefix_table_bytes_estimate
+                for table in self.huffman_tables.values()
             ),
         )
 

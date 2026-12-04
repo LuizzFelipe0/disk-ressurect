@@ -13,6 +13,7 @@ import random
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -28,6 +29,7 @@ from infrastructure.formats.jpeg.entropy import (
     JPEGEntropyLimits,
     validate_baseline_jpeg,
 )
+from infrastructure.formats.jpeg import entropy as jpeg_entropy_module
 from infrastructure.formats.jpeg.validator import valid_jpeg
 
 
@@ -91,6 +93,35 @@ def _stuffed_byte_fixture() -> bytes:
 
 
 class JPEGEntropyValidationTests(unittest.TestCase):
+    def test_prefix_lookup_matches_bitwise_reference(self):
+        originals = (
+            jpeg_fixture(seed=601, quality=82),
+            jpeg_fixture(seed=602, quality=88, restart_blocks=4),
+            jpeg_fixture(seed=603, quality=79)[:-2],
+        )
+        for data in originals:
+            with self.subTest(length=len(data)):
+                with patch.object(jpeg_entropy_module, "_USE_HUFFMAN_PREFIX_LOOKUP", True):
+                    optimized = validate_baseline_jpeg(data)
+                with patch.object(jpeg_entropy_module, "_USE_HUFFMAN_PREFIX_LOOKUP", False):
+                    reference = validate_baseline_jpeg(data)
+                self.assertEqual(
+                    (
+                        optimized.status, optimized.reason, optimized.bytes_evaluated,
+                        optimized.validated_bytes, optimized.failure_offset,
+                        optimized.validated_mcus, optimized.expected_mcus,
+                        optimized.restart_markers, optimized.entropy_bits_read,
+                        optimized.entropy_bits_processed,
+                    ),
+                    (
+                        reference.status, reference.reason, reference.bytes_evaluated,
+                        reference.validated_bytes, reference.failure_offset,
+                        reference.validated_mcus, reference.expected_mcus,
+                        reference.restart_markers, reference.entropy_bits_read,
+                        reference.entropy_bits_processed,
+                    ),
+                )
+
     def test_supported_real_jpeg_matrix_remains_valid_and_decodable(self):
         fixtures = (
             ("baseline-no-restart-q61", jpeg_fixture(width=96, height=72, quality=61, seed=2701)),

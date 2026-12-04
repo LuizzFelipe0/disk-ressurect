@@ -95,6 +95,7 @@ class JPEGReconstructionResult:
     entropy_bits_processed: int
     entropy_prefix_bytes_processed: int
     checkpoint_state_bytes_estimate: int
+    entropy_state_bytes_estimate: int
 
     @property
     def candidate_pairs_attempted(self) -> int:
@@ -172,7 +173,7 @@ class JPEGFragmentReconstructor:
             "validations": 0, "work_units": 0, "eois": 0,
             "checkpoint_builds": 0, "resumed_validations": 0,
             "full_replay_validations": 0, "entropy_bits": 0,
-            "prefix_bytes": 0, "checkpoint_state": 0,
+            "prefix_bytes": 0, "checkpoint_state": 0, "entropy_state": 0,
             "rejected": 0, "unsupported": 0,
             "requested": 0, "returned": 0, "operations": 0,
             "retained": 0, "peak_transient": 0,
@@ -246,6 +247,15 @@ class JPEGFragmentReconstructor:
                         counters["checkpoint_state"] = max(
                             counters["checkpoint_state"], checkpoint.estimated_state_bytes,
                         )
+                    prefix_buffers = (
+                        counters["retained"] + len(prefix)
+                        + (checkpoint.estimated_state_bytes if checkpoint else 0)
+                    )
+                    if not self._record_entropy_state(
+                        counters, prefix_validation, prefix_buffers,
+                    ):
+                        stop_reason = "retained_memory_limit"
+                        raise _SearchStop
                     if prefix_validation.status == "cancelled":
                         stop_reason = "cancelled"
                         raise _SearchStop
@@ -377,6 +387,11 @@ class JPEGFragmentReconstructor:
                                 counters["full_replay_validations"] += 1
                                 prefix_start = 0
                             counters["validations"] += 1
+                            if not self._record_entropy_state(
+                                counters, validation, transient_with_candidate,
+                            ):
+                                stop_reason = "retained_memory_limit"
+                                raise _SearchStop
                             counters["entropy_bits"] += validation.entropy_bits_processed
                             prefix_end = min(validation.bytes_evaluated, prefix_length)
                             counters["prefix_bytes"] += max(0, prefix_end - prefix_start)
@@ -465,7 +480,7 @@ class JPEGFragmentReconstructor:
             "validations": 0, "work_units": 0, "eois": 0,
             "checkpoint_builds": 0, "resumed_validations": 0,
             "full_replay_validations": 0, "entropy_bits": 0,
-            "prefix_bytes": 0, "checkpoint_state": 0,
+            "prefix_bytes": 0, "checkpoint_state": 0, "entropy_state": 0,
             "rejected": 0, "unsupported": 0,
             "requested": 0, "returned": 0, "operations": 0,
             "retained": 0, "peak_transient": 0,
@@ -536,6 +551,13 @@ class JPEGFragmentReconstructor:
                     counters["checkpoint_state"] = max(
                         counters["checkpoint_state"], first_checkpoint.estimated_state_bytes,
                     )
+                prefix_buffers = (
+                    counters["retained"] + len(prefix)
+                    + (first_checkpoint.estimated_state_bytes if first_checkpoint else 0)
+                )
+                if not self._record_entropy_state(counters, first_result, prefix_buffers):
+                    stop_reason = "retained_memory_limit"
+                    raise _SearchStop
                 if first_result.status == "cancelled":
                     stop_reason = "cancelled"
                     raise _SearchStop
@@ -635,6 +657,19 @@ class JPEGFragmentReconstructor:
                                 counters["checkpoint_state"],
                                 advanced_checkpoint.estimated_state_bytes,
                             )
+                        middle_buffers = (
+                            counters["retained"] + len(prefix) + len(middle_bytes)
+                            + len(logical_prefix)
+                            + (first_checkpoint.estimated_state_bytes
+                               if first_checkpoint else 0)
+                            + (advanced_checkpoint.estimated_state_bytes
+                               if advanced_checkpoint else 0)
+                        )
+                        if not self._record_entropy_state(
+                            counters, middle_result, middle_buffers,
+                        ):
+                            stop_reason = "retained_memory_limit"
+                            raise _SearchStop
                         if middle_result.status == "cancelled":
                             stop_reason = "cancelled"
                             raise _SearchStop
@@ -765,6 +800,11 @@ class JPEGFragmentReconstructor:
                                     )
                                     counters["full_replay_validations"] += 1
                                 counters["validations"] += 1
+                                if not self._record_entropy_state(
+                                    counters, validation, candidate_peak,
+                                ):
+                                    stop_reason = "retained_memory_limit"
+                                    raise _SearchStop
                                 counters["entropy_bits"] += validation.entropy_bits_processed
                                 prefix_start = checkpoint.entropy_position if checkpoint else 0
                                 counters["prefix_bytes"] += max(
@@ -874,6 +914,7 @@ class JPEGFragmentReconstructor:
             counters["checkpoint_builds"], counters["resumed_validations"],
             counters["full_replay_validations"], counters["entropy_bits"],
             counters["prefix_bytes"], counters["checkpoint_state"],
+            counters["entropy_state"],
         )
 
     def _identity(self) -> str:
@@ -938,6 +979,13 @@ class JPEGFragmentReconstructor:
         if data:
             read_spans.append((offset, offset + len(data)))
         return data
+
+    def _record_entropy_state(self, counters, validation, live_buffer_bytes) -> bool:
+        state_bytes = validation.huffman_prefix_table_bytes_estimate
+        counters["entropy_state"] = max(counters["entropy_state"], state_bytes)
+        peak_bytes = live_buffer_bytes + state_bytes
+        counters["peak_transient"] = max(counters["peak_transient"], peak_bytes)
+        return peak_bytes <= self.limits.max_retained_bytes
 
     def _should_stop(self, started):
         return (self.cancelled is not None and self.cancelled()) or self.clock() - started >= self.limits.max_seconds
