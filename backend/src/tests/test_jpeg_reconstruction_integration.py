@@ -15,8 +15,11 @@ from unittest.mock import patch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_jpeg_bifragment_reconstruction import CLUSTER, _split_forward, jpeg_fixture
+from test_jpeg_bifragment_reconstruction import (
+    CLUSTER, _jpeg_fixture, _split_forward, jpeg_fixture,
+)
 from test_jpeg_orphan_partial_recovery import jpeg_bytes, parent_with_thumbnail
+from test_jpeg_three_extent_reconstruction import _three_extent_source
 
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
@@ -135,6 +138,64 @@ class JPEGReconstructionIntegrationTests(unittest.TestCase):
         self.assertIn(expected_hash, recovered_hashes)
         self.assertEqual(2, recovered_count)
         self.assertEqual(1, len(recovered_hashes - {expected_hash}))
+        self.assertTrue(all(disk.closed for disk in opened))
+
+    def test_integrated_three_extent_reconstruction_extracts_exact_fixture_bytes(self):
+        original = _jpeg_fixture(
+            width=96, height=96, seed=9001, quality=95, subsampling=2,
+        )
+        fragmented, continuation_offsets, cut_positions = _three_extent_source(original)
+        source_hash_before = hashlib.sha256(fragmented).digest()
+
+        contiguous = RawContentCarver(MemoryDisk(fragmented)).scan(((0, len(fragmented)),))
+        self.assertFalse(any(item.data == original for item in contiguous.files))
+
+        builder, snapshot, _volume, opened = _catalog(fragmented, enabled=True)
+        candidates = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+        ]
+        self.assertEqual(1, len(candidates))
+        candidate = candidates[0]
+        evidence = candidate.properties["fragmentReconstruction"]
+        self.assertEqual(3, evidence["extentCount"])
+        self.assertEqual("unknown", candidate.candidate.integrity_state)
+        self.assertEqual("search_exhausted", snapshot.content_carving_summary[
+            "jpegFragmentReconstruction"]["stopReason"])
+        self.assertEqual(
+            (0, cut_positions[0], cut_positions[1]),
+            tuple(item["logicalOffset"] for item in evidence["orderedFragments"]),
+        )
+        self.assertEqual(
+            (0, continuation_offsets[0], continuation_offsets[1]),
+            tuple(item["physicalOffset"] for item in evidence["orderedFragments"]),
+        )
+
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(fragmented), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            recovered_count = extractor.extract(destination)
+            recovered_hashes = {
+                hashlib.sha256(Path(os.path.join(root, name)).read_bytes()).digest()
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            }
+
+        # The oracle hash, cuts and continuation positions are used only after extraction.
+        expected_hash = hashlib.sha256(original).digest()
+        self.assertNotIn(expected_hash, {
+            hashlib.sha256(item.data).digest() for item in contiguous.files
+        })
+        self.assertIn(expected_hash, recovered_hashes)
+        self.assertGreaterEqual(recovered_count, 1)
+        self.assertEqual(source_hash_before, hashlib.sha256(fragmented).digest())
         self.assertTrue(all(disk.closed for disk in opened))
 
     def test_reconstruction_is_disabled_by_default_and_progressive_jpeg_stays_contiguous(self):
