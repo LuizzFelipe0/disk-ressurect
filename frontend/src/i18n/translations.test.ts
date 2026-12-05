@@ -41,6 +41,17 @@ describe("application translations", () => {
       expect(translate(language, "forceFreshValidation")).toBeTruthy();
       expect(translate(language, "enablePngFragmentReconstruction")).toBeTruthy();
       expect(translate(language, "pngFragmentReconstructionInfo")).toBeTruthy();
+      expect(translate(language, "enableJpegFragmentReconstruction")).toBeTruthy();
+      expect(translate(language, "jpegFragmentReconstructionInfo")).toBeTruthy();
+      expect(translate(language, "jpegReconstructionHeading")).toBeTruthy();
+      const jpegSummary = translate(language, "jpegReconstructionSummary", {
+        classification: "ambiguous", signatures: 2, total: 3, two: 1, three: 2,
+        hypotheses: 2, unsupported: 0, added: 0, thumbnails: 0, bytes: "8192", reads: 12,
+        work: 20, seconds: "0.5", memory: "1024", stop: "ambiguous",
+      });
+      expect(jpegSummary).toContain("ambiguous");
+      expect(jpegSummary).not.toContain("{unsupported}");
+      expect(translate(language, "jpegReconstructionIntegrityNotice")).toBeTruthy();
       expect(translate(language, "advancedDiscoveryRunning")).toBeTruthy();
       expect(translate(language, "partialExportRunning")).toBeTruthy();
       expect(translate(language, "expandedDiscoveryCompleted")).toBeTruthy();

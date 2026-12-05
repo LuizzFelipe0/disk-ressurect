@@ -48,6 +48,8 @@ export const RecoveryPage: React.FC = () => {
     React.useState<CarvingOptions["maxCandidateReadMiBPerFormat"]>(1024);
   const [enablePngFragmentReconstruction, setEnablePngFragmentReconstruction] =
     React.useState(false);
+  const [enableJpegFragmentReconstruction, setEnableJpegFragmentReconstruction] =
+    React.useState(false);
   const [auditOpen, setAuditOpen] = React.useState(false);
   const [recoveryResultsOpen, setRecoveryResultsOpen] = React.useState(false);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -172,6 +174,7 @@ export const RecoveryPage: React.FC = () => {
       maxRetainedMiB: maxCarvedRetainedMiB,
       maxCandidateReadMiBPerFormat,
       enablePngFragmentReconstruction,
+      enableJpegFragmentReconstruction,
     }, forceFreshValidation);
     if (built) setActiveStep(3);
   };
@@ -204,6 +207,8 @@ export const RecoveryPage: React.FC = () => {
         setMaxCandidateReadMiBPerFormat={setMaxCandidateReadMiBPerFormat}
         enablePngFragmentReconstruction={enablePngFragmentReconstruction}
         setEnablePngFragmentReconstruction={setEnablePngFragmentReconstruction}
+        enableJpegFragmentReconstruction={enableJpegFragmentReconstruction}
+        setEnableJpegFragmentReconstruction={setEnableJpegFragmentReconstruction}
         onBack={() => setActiveStep(1)} onStart={() => void runCatalogBuild()} />}
 
       <CatalogStep recovery={recovery} language={language} t={t} visited={catalogStepVisited}
@@ -395,6 +400,36 @@ export const RecoveryPage: React.FC = () => {
             })}
           </ValidationNotice>
           <p>{t("pngReconstructionIntegrityNotice")}</p>
+        </section>}
+        {contentCarving?.jpegFragmentReconstruction && <section
+          aria-label={t("jpegReconstructionHeading")}>
+          <h3>{t("jpegReconstructionHeading")}</h3>
+          <ValidationNotice role="status" $inconclusive={
+            !contentCarving.jpegFragmentReconstruction.scopeComplete
+            || !contentCarving.jpegFragmentReconstruction.signatureDiscoveryComplete
+            || contentCarving.jpegFragmentReconstruction.classification
+              !== "unique_structural_hypothesis_in_scope"
+          }>
+            {t("jpegReconstructionSummary", {
+              classification: contentCarving.jpegFragmentReconstruction.classification,
+              signatures: contentCarving.jpegFragmentReconstruction.signaturesExamined,
+              total: contentCarving.jpegFragmentReconstruction.eligibleSignatures,
+              two: contentCarving.jpegFragmentReconstruction.twoExtentHypotheses,
+              three: contentCarving.jpegFragmentReconstruction.threeExtentHypotheses,
+              unsupported: contentCarving.jpegFragmentReconstruction.unsupportedCandidates,
+              hypotheses: contentCarving.jpegFragmentReconstruction.structuralHypotheses,
+              added: contentCarving.jpegFragmentReconstruction.catalogCandidatesAdded,
+              thumbnails: contentCarving.jpegFragmentReconstruction.thumbnailOutcomes
+                .filter((item) => item.status === "extracted").length,
+              bytes: contentCarving.jpegFragmentReconstruction.bytesRead.toLocaleString(language),
+              reads: contentCarving.jpegFragmentReconstruction.readOperations,
+              work: contentCarving.jpegFragmentReconstruction.candidateWorkUnits,
+              seconds: contentCarving.jpegFragmentReconstruction.elapsedSeconds.toFixed(2),
+              memory: contentCarving.jpegFragmentReconstruction.retainedBytesEstimate.toLocaleString(language),
+              stop: contentCarving.jpegFragmentReconstruction.stopReason,
+            })}
+          </ValidationNotice>
+          <p>{t("jpegReconstructionIntegrityNotice")}</p>
         </section>}
         {contentCarving?.pngPayloadFragmentReconstruction && <section
           aria-label={t("pngPayloadReconstructionHeading")}>

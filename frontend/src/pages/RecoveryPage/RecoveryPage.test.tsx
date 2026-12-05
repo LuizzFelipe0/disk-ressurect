@@ -102,6 +102,7 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
             secondsPerPass: 2, seconds: 8, retainedBytes: 16777216,
           },
         },
+        jpegFragmentReconstruction: null as import("../../types/recovery").JPEGFragmentReconstructionSummary | null,
         pngPayloadFragmentReconstruction: {
           enabled: true,
           strategy: "single_cluster_aligned_idat_payload_cut",
@@ -541,6 +542,7 @@ describe("RecoveryPage audit details", () => {
     expect(recovery.buildCatalog).toHaveBeenCalledWith(true, {
       scanBudgetGiB: 64, maxFiles: 16384, maxRetainedMiB: 512,
       maxCandidateReadMiBPerFormat: 1024, enablePngFragmentReconstruction: false,
+      enableJpegFragmentReconstruction: false,
     }, true);
   });
 
@@ -553,6 +555,55 @@ describe("RecoveryPage audit details", () => {
     expect(recovery.buildCatalog).toHaveBeenCalledWith(true, expect.objectContaining({
       enablePngFragmentReconstruction: true,
     }), true);
+  });
+
+  it("sends the opt-in JPEG reconstruction setting through the scan request", () => {
+    recovery.buildCatalog = vi.fn();
+    renderRecoveryPage();
+    goToScan();
+    fireEvent.click(screen.getByRole("checkbox", { name: /reconstrução.*JPEG/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
+    expect(recovery.buildCatalog).toHaveBeenCalledWith(true, expect.objectContaining({
+      enableJpegFragmentReconstruction: true,
+    }), true);
+  });
+
+  it("shows JPEG ambiguity, resource counts and integrity limits from the backend summary", () => {
+    recovery.catalog.contentCarving.jpegFragmentReconstruction = {
+      enabled: true,
+      status: "complete",
+      classification: "ambiguous",
+      stopReason: "ambiguous",
+      scopeComplete: true,
+      signatureDiscoveryComplete: true,
+      eligibleSignatures: 2,
+      signaturesExamined: 2,
+      unexaminedSignatures: 0,
+      twoExtentHypotheses: 1,
+      threeExtentHypotheses: 2,
+      unsupportedCandidates: 0,
+      structuralHypotheses: 2,
+      catalogCandidatesAdded: 0,
+      bytesRead: 8192,
+      readOperations: 12,
+      candidateWorkUnits: 20,
+      elapsedSeconds: 0.5,
+      retainedBytesEstimate: 1024,
+      retainedMemoryDefinition: "retained estimate, not RSS",
+      integrity: "unknown",
+      historicalAttribution: "unknown",
+      limits: { candidateWorkUnits: 256 },
+      thumbnailOutcomes: [],
+    };
+    renderRecoveryPage();
+    goToCatalog();
+    fireEvent.click(screen.getByRole("button", { name: "Detalhes da auditoria do disco" }));
+    expect(screen.getByRole("heading", { name: "Resumo da reconstrução JPEG" })).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Resumo da reconstrução JPEG" }))
+      .getByRole("status").textContent).toContain("ambiguous");
+    expect(within(screen.getByRole("region", { name: "Resumo da reconstrução JPEG" }))
+      .getByRole("status").textContent).toContain("0 candidatos de modo não suportado");
+    expect(screen.getByText(/não comprova a identidade histórica/i)).toBeTruthy();
   });
 
   it("does not expose partial PNG recovery controls or results", () => {

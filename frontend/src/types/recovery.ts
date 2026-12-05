@@ -4,6 +4,7 @@ export type {
   FragmentReconstructionEvidence,
   PNGFragmentReconstructionSummary,
   PNGPayloadFragmentReconstructionSummary,
+  JPEGFragmentReconstructionSummary,
   BackendRuntimeStatus,
   CatalogInfo,
   CatalogNode,

@@ -25,6 +25,7 @@ export interface CarvingOptions {
   maxRetainedMiB: 128 | 256 | 512;
   maxCandidateReadMiBPerFormat: 256 | 512 | 1024;
   enablePngFragmentReconstruction?: boolean;
+  enableJpegFragmentReconstruction?: boolean;
 }
 
 export interface ExpandedDiscoveryResult {
@@ -58,19 +59,32 @@ export interface PartialExportResult {
 }
 
 export interface FragmentReconstructionEvidence {
-  strategy: "aligned_complete_idat_chunks";
+  strategy:
+    | "aligned_complete_idat_chunks"
+    | "single_idat_payload_split"
+    | "jpeg_fragment_reconstruction"
+    | "jpeg_exif_thumbnail";
   signatureOffset: number;
-  sourceRanges: number[];
-  orderedFragments: [number, number, number][];
-  validation: "png_structure_hypothesis";
+  sourceRanges: [number, number][];
+  orderedFragments: Array<[number, number, number] | {
+    logicalOffset: number;
+    physicalOffset: number;
+    length: number;
+  }>;
+  validation: "png_structure_hypothesis" | "baseline_entropy_valid" | "not_validated";
   searchComplete: boolean;
-  searchStopReason: string;
-  hypothesisStatus:
+  searchStopReason?: string;
+  searchClassification?: string;
+  hypothesisStatus?:
     | "unique_hypothesis_in_scope"
     | "multiple_competing_hypotheses"
     | "resource_limited_search"
     | "inconclusive_search"
     | "rejected";
+  extentCount?: number;
+  historicalIntegrity?: "unknown";
+  metadataAssociation?: string;
+  parentSourceRange?: [number, number];
 }
 
 export interface PNGFragmentReconstructionSummary {
@@ -133,6 +147,42 @@ export interface PNGPayloadFragmentReconstructionSummary {
   limits?: Record<string, number>;
 }
 
+export interface JPEGFragmentReconstructionSummary {
+  enabled: boolean;
+  status: "complete" | "pending" | "stopped" | "not_run";
+  classification: string;
+  stopReason: string;
+  scopeComplete: boolean;
+  signatureDiscoveryComplete: boolean;
+  eligibleSignatures: number;
+  signaturesExamined: number;
+  unexaminedSignatures: number;
+  twoExtentHypotheses: number;
+  threeExtentHypotheses: number;
+  unsupportedCandidates: number;
+  structuralHypotheses: number;
+  catalogCandidatesAdded: number;
+  bytesRead: number;
+  readOperations: number;
+  candidateWorkUnits: number;
+  elapsedSeconds: number;
+  retainedBytesEstimate: number;
+  retainedMemoryDefinition: string;
+  integrity: "unknown";
+  historicalAttribution: "unknown";
+  limits: Record<string, number>;
+  thumbnailOutcomes: Array<{
+    parentOffset: number;
+    status: string;
+    reason: string;
+    componentRange: number[] | null;
+    componentSize: number;
+    validation: string;
+    metadataAssociation: string;
+    historicalIntegrity: "unknown";
+  }>;
+}
+
 export interface CatalogNode {
   id: string;
   name: string;
@@ -187,6 +237,7 @@ export interface ContentCarvingSummary {
   validationScope?: string;
   pngFragmentReconstruction?: PNGFragmentReconstructionSummary;
   pngPayloadFragmentReconstruction?: PNGPayloadFragmentReconstructionSummary;
+  jpegFragmentReconstruction?: JPEGFragmentReconstructionSummary;
   continuation?: {
     passes: number;
     stopReason: string;

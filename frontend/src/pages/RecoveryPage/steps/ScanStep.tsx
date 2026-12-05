@@ -22,6 +22,8 @@ interface ScanStepProps extends RecoveryStepProps {
   setMaxCandidateReadMiBPerFormat: (value: CarvingOptions["maxCandidateReadMiBPerFormat"]) => void;
   enablePngFragmentReconstruction: boolean;
   setEnablePngFragmentReconstruction: (value: boolean) => void;
+  enableJpegFragmentReconstruction: boolean;
+  setEnableJpegFragmentReconstruction: (value: boolean) => void;
   onBack: () => void;
   onStart: () => void;
 }
@@ -32,6 +34,7 @@ export const ScanStep: React.FC<ScanStepProps> = ({
   maxCarvedRetainedMiB, setMaxCarvedRetainedMiB,
   maxCandidateReadMiBPerFormat, setMaxCandidateReadMiBPerFormat, onBack, onStart,
   enablePngFragmentReconstruction, setEnablePngFragmentReconstruction,
+  enableJpegFragmentReconstruction, setEnableJpegFragmentReconstruction,
 }) => {
   const sourceName = recovery.disks.find((disk) =>
     String(disk.number) === recovery.selectedDiskNumber)?.displayName ?? "";
@@ -60,6 +63,13 @@ export const ScanStep: React.FC<ScanStepProps> = ({
             onChange={(event) => setEnablePngFragmentReconstruction(event.target.checked)} />
             {t("enablePngFragmentReconstruction")}</label>
           <InfoButton description={t("pngFragmentReconstructionInfo")} label={t("moreInfo")} />
+        </ScanOption>
+        <ScanOption>
+          <label><input type="checkbox" checked={enableJpegFragmentReconstruction}
+            disabled={recovery.busy || !includeOrphaned}
+            onChange={(event) => setEnableJpegFragmentReconstruction(event.target.checked)} />
+            {t("enableJpegFragmentReconstruction")}</label>
+          <InfoButton description={t("jpegFragmentReconstructionInfo")} label={t("moreInfo")} />
         </ScanOption>
         <CarvingBudgetControls>
           <FormField label={t("carvingScanBudget")}>
