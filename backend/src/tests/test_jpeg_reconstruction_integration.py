@@ -380,6 +380,31 @@ class JPEGReconstructionIntegrationTests(unittest.TestCase):
             }
         self.assertIn(thumbnail_hash, recovered_hashes)
 
+        component = nodes[0]
+        source_range = component.properties["fragmentReconstruction"]["sourceRanges"][0]
+        changed_parent = bytearray(damaged_parent)
+        changed_parent[source_range[0]] ^= 0x01
+        changed_reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(bytes(changed_parent)),
+            builder.content_reference_store,
+        )
+        changed_extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=changed_reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            recovered_count = changed_extractor.extract(
+                destination, selected_nodes=[component],
+            )
+            output_paths = [
+                os.path.join(root, name)
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            ]
+        self.assertEqual(0, recovered_count)
+        self.assertEqual([], output_paths)
+        self.assertEqual("content_mismatch", changed_extractor.results[0].status)
+
     def test_option_contract_is_false_by_default_and_boolean_only(self):
         self.assertFalse(CarvingOptionsDto.from_payload({}).enable_jpeg_fragment_reconstruction)
         self.assertTrue(CarvingOptionsDto.from_payload({
