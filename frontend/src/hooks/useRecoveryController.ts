@@ -130,7 +130,8 @@ export function useRecoveryController() {
   }, [setError, setStatus]);
 
   const runExpandedDiscovery = useCallback(async (authorizeUnknownAllocation: boolean) => {
-    if (!source.selectedVolumeId || !catalog || recoveryCommandInFlight.current) return false;
+    if (!source.selectedVolumeId || !catalog || recoveryCommandInFlight.current
+      || expandedDiscoveryAttempted) return false;
     if (!authorizeUnknownAllocation) {
       setError("Explicit authorization is required to examine unknown-allocation ranges.");
       return false;
@@ -161,7 +162,7 @@ export function useRecoveryController() {
       setAdvancedOperationKind(null);
       finishOperation(operationId); setBusy(false); recoveryCommandInFlight.current = false;
     }
-  }, [source.selectedVolumeId, catalog, ensureAdministrator, beginOperation, finishOperation,
+  }, [source.selectedVolumeId, catalog, expandedDiscoveryAttempted, ensureAdministrator, beginOperation, finishOperation,
     setBusy, setError, setProgress, setStatus]);
 
   const exportPartial = useCallback(async () => {

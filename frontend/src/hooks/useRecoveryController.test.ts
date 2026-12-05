@@ -3,7 +3,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useRecoveryController } from "./useRecoveryController";
 
-const { listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFileTypes, previewFile, recover, onProgress, getBackendStatus, onBackendStatus, getPrivilegeStatus, requestAdministrator } = vi.hoisted(() => ({
+const { listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFileTypes, previewFile, recover, expandedDiscovery, onProgress, getBackendStatus, onBackendStatus, getPrivilegeStatus, requestAdministrator } = vi.hoisted(() => ({
   listDisks: vi.fn(),
   listPartitions: vi.fn(),
   scanCatalog: vi.fn(),
@@ -11,6 +11,7 @@ const { listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFile
   listSupportedFileTypes: vi.fn(),
   previewFile: vi.fn(),
   recover: vi.fn(),
+  expandedDiscovery: vi.fn(),
   onProgress: vi.fn(() => vi.fn()),
   getBackendStatus: vi.fn(),
   onBackendStatus: vi.fn(() => vi.fn()),
@@ -27,6 +28,7 @@ vi.mock("../services/recoveryService", () => ({
     listSupportedFileTypes,
     previewFile,
     recover,
+    expandedDiscovery,
     onProgress,
     getBackendStatus,
     onBackendStatus,
@@ -99,6 +101,30 @@ describe("useRecoveryController backend lifecycle", () => {
 
     expect(scanCatalog).toHaveBeenCalledWith("1:4096", true, undefined, false, expect.any(String));
     expect(result.current.catalog?.diskValidation).toEqual(diskValidation);
+  });
+
+  it("allows one expanded discovery attempt per catalog generation", async () => {
+    scanCatalog.mockResolvedValue({ recordCount: 0, availableExtensions: [], roots: [] });
+    expandedDiscovery.mockResolvedValue({ status: "stopped", stopReason: "time_budget" });
+    const { result } = renderHook(() => useRecoveryController());
+    await waitFor(() => expect(result.current.backendStatus).toBe("ready"));
+    act(() => result.current.selectVolume("1:4096"));
+    await act(async () => { await result.current.buildCatalog(); });
+
+    expect(result.current.expandedDiscoveryAttempted).toBe(false);
+    await act(async () => { expect(await result.current.runExpandedDiscovery(true)).toBe(true); });
+    expect(result.current.expandedDiscoveryAttempted).toBe(true);
+    expect(expandedDiscovery).toHaveBeenCalledTimes(1);
+    expect(expandedDiscovery).toHaveBeenCalledWith("1:4096", true, expect.any(String));
+
+    await act(async () => { expect(await result.current.runExpandedDiscovery(true)).toBe(false); });
+    expect(expandedDiscovery).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await result.current.buildCatalog(); });
+    expect(result.current.expandedDiscoveryAttempted).toBe(false);
+    expect(result.current.expandedDiscoveryResult).toBeNull();
+    await act(async () => { expect(await result.current.runExpandedDiscovery(true)).toBe(true); });
+    expect(expandedDiscovery).toHaveBeenCalledTimes(2);
   });
 
   it("clears the previous catalog selection as soon as a rebuild starts", async () => {
