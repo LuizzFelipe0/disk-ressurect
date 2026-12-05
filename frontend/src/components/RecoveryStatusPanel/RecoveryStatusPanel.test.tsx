@@ -29,8 +29,7 @@ describe("RecoveryStatusPanel", () => {
   });
 
   it("shows progress and retries a resumable scan", () => {
-    const onRetryScan = vi.fn();
-    render(<RecoveryStatusPanel {...defaults} partitionScanCanResume onRetryScan={onRetryScan} />);
+    render(<RecoveryStatusPanel {...defaults} busy />);
 
     expect(screen.getByRole("status").textContent).toContain("Scanning disk…");
     const progress = screen.getByRole("progressbar", { name: "Recovery progress" });
@@ -39,12 +38,17 @@ describe("RecoveryStatusPanel", () => {
     expect(screen.getByRole("status").textContent).toContain("25/100");
     expect(progress.querySelector("span")).toBeNull();
     expect((progress.firstElementChild as HTMLElement).style.height).toBe("3rem");
+  });
+
+  it("allows a resumable scan to be retried while idle", () => {
+    const onRetryScan = vi.fn();
+    render(<RecoveryStatusPanel {...defaults} partitionScanCanResume onRetryScan={onRetryScan} />);
     fireEvent.click(screen.getByRole("button", { name: "Retry scan" }));
     expect(onRetryScan).toHaveBeenCalledTimes(1);
   });
 
   it("does not announce zero completion when the total is unknown", () => {
-    render(<RecoveryStatusPanel {...defaults} progress={{ ...defaults.progress, total: 0 }} />);
+    render(<RecoveryStatusPanel {...defaults} busy progress={{ ...defaults.progress, total: 0 }} />);
     const progress = screen.getByRole("progressbar", { name: "Recovery progress" });
     expect(progress.getAttribute("aria-valuenow")).toBeNull();
     expect(progress.getAttribute("aria-valuetext")).toBeNull();
@@ -74,6 +78,13 @@ describe("RecoveryStatusPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByRole("progressbar", { name: "Recovery progress" })).toBeTruthy();
+    expect(screen.queryByRole("progressbar", { name: "Recovery progress" })).toBeNull();
+  });
+
+  it("does not show an inactive progress indicator after an operation finishes", () => {
+    render(<RecoveryStatusPanel {...defaults} busy={false} progress={defaults.progress} />);
+    expect(screen.queryByRole("progressbar", { name: "Recovery progress" })).toBeNull();
+    expect(screen.queryByText("No active progress")).toBeNull();
+    expect(screen.queryByText("25/100 · 25%")).toBeNull();
   });
 });

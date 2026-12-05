@@ -26,6 +26,16 @@ export const PageContent = styled.div`
   @media (max-width: 980px) { padding: 12px 16px; }
 `;
 
+export const StatusRegion = styled.div`
+  width: min(1150px, 100%);
+  flex: 0 0 auto;
+  margin: 0 auto;
+  padding: 0 24px 12px;
+  box-sizing: border-box;
+  > div { width: 100%; }
+  @media (max-width: 980px) { padding: 0 16px 10px; }
+`;
+
 export const WorkflowPanel = styled.section`
   display: flex;
   width: 100%;

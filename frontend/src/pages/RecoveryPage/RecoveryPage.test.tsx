@@ -19,6 +19,7 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
     exportPartial: vi.fn(),
     advancedOperationKind: "" as "" | "discovery" | "partial",
     expandedDiscoveryResult: null as import("../../types/recovery").ExpandedDiscoveryResult | null,
+    expandedDiscoveryAttempted: false,
     partialExportResult: null as import("../../types/recovery").PartialExportResult | null,
     error: "",
     status: "Catalog ready",
@@ -246,6 +247,14 @@ const goToCatalog = () => fireEvent.click(screen.getByRole("button", { name: "4 
 const goToScan = () => fireEvent.click(screen.getByRole("button", { name: "3 Varredura" }));
 
 describe("RecoveryPage audit details", () => {
+  it("keeps recovery status outside the scrolling workflow content", () => {
+    renderRecoveryPage();
+    const content = document.getElementById("recovery-page-content");
+    const status = screen.getByLabelText("Status da recuperação");
+    expect(content).toBeTruthy();
+    expect(content?.contains(status)).toBe(false);
+  });
+
   it("offers cancellation while a catalog scan is running", () => {
     recovery.catalogBuildActive = true;
     recovery.catalogCancellationRequested = false;
@@ -619,6 +628,7 @@ describe("RecoveryPage audit details", () => {
     recovery.advancedOperationKind = "discovery";
     renderRecoveryPage();
     goToCatalog();
+    fireEvent.click(screen.getByText("Descoberta física expandida"));
     expect(screen.getByText(/descoberta expandida está em execução/).getAttribute("role")).toBe("status");
     const run = screen.getByRole("button", { name: "Executar descoberta limitada" });
     expect((run as HTMLButtonElement).disabled).toBe(true);
@@ -646,9 +656,13 @@ describe("RecoveryPage audit details", () => {
     };
     renderRecoveryPage();
     goToCatalog();
-    expect(screen.getByText(/Busca stopped; 1 candidatos estruturais/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Descoberta física expandida"));
+    expect(screen.getByText("Evidências adicionais")).toBeTruthy();
+    expect(screen.getAllByText(/Interrompida por limite de recursos/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/não comprova exclusão, origem histórica ou integridade original/)).toBeTruthy();
-    expect(screen.getByText(/Origem verificada synthetic-source/)).toBeTruthy();
+    expect(screen.getByText("Detalhes técnicos").closest("details")?.open).toBe(false);
+    fireEvent.click(screen.getByText("Detalhes técnicos"));
+    expect(screen.getByText("synthetic-source")).toBeTruthy();
     recovery.expandedDiscoveryResult = null;
   });
 

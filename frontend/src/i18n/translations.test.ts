@@ -2,6 +2,34 @@ import { describe, expect, it } from "vitest";
 import { translate, translateError, translateStatus } from "./translations";
 
 describe("application translations", () => {
+  it("localizes expanded discovery labels, scopes and stop reasons", () => {
+    const languages = ["pt-BR", "en-US", "es-ES", "fr-FR", "zh-CN"] as const;
+    const keys = [
+      "advancedDiscoveryEvidenceOnly", "advancedDiscoveryDescription", "advancedDiscoveryResultHeading",
+      "discoveryDisabledRunning", "discoveryDisabledConsent", "discoveryDisabledUsed",
+      "discoveryStopComplete", "discoveryStopNoRanges", "discoveryStopLimit", "discoveryStopSafety",
+      "discoveryStopError", "discoveryStopCancelled", "discoveryStopUnknown",
+      "discoveryAllocationTrustedFree", "discoveryAllocationBitmapUnobserved",
+      "discoveryAllocationPossiblyReused", "discoveryAllocationUnknown",
+      "discoveryAllocationCurrentlyAllocated", "discoveryAllocationOther", "discoveryStateComplete",
+      "discoveryStateStopped", "discoveryVolumeScope", "discoveryCandidatesFound", "discoveryRangeScanWork",
+      "discoveryUniqueBytesRead", "discoverySourceReadTraffic", "discoveryElapsed", "discoveryStructuralMatch",
+      "discoveryAttributionUnknown", "discoveryNoCandidates", "discoveryCategoriesMayOverlap",
+      "discoveryTechnicalDetails", "discoveryAllocationEvidence", "discoveryBitmapValid",
+      "discoveryBitmapUnavailable", "discoveryRequestedReadBytes", "discoveryReturnedReadBytes",
+      "discoveryReadOperations", "discoveryCandidateValidationBytes", "discoveryCandidateBufferEstimate",
+      "discoveryPendingCategoryWork", "discoverySourceIdentity", "discoveryVolumeOffsets", "discoveryStopCode",
+      "discoveryTierCode", "discoveryTierStopCode", "discoveryTierRangeTruncated",
+      "discoveryPotentialRangeScope", "discoverySelectedScope", "discoveryExaminedCoverage",
+      "discoveryPendingSelectedScope", "discoveryDeferredByRangeCap", "discoveryMetricInconsistent",
+      "discoveryYes", "discoveryNo",
+    ] as const;
+    for (const language of languages) {
+      for (const key of keys) expect(translate(language, key)).toBeTruthy();
+      expect(translate(language, "discoverySeconds", { seconds: "2.00" })).toContain("2.00");
+    }
+  });
+
   it("provides the main recovery actions in every language exported by the shared toggle", () => {
     const languages = ["pt-BR", "en-US", "es-ES", "fr-FR", "zh-CN"] as const;
     for (const language of languages) {

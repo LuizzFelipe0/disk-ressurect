@@ -24,6 +24,7 @@ import {
   BrowserFrame,
   PageContent,
   PageLayout,
+  StatusRegion,
   FilterBackdrop,
   FilterPanel,
   FilterPanelContent,
@@ -542,6 +543,8 @@ export const RecoveryPage: React.FC = () => {
         </>}
       </DiskAuditOverlay>}
 
+      </PageContent>
+      <StatusRegion>
       <RecoveryStatusPanel
         status={translateStatus(recovery.status, language)}
         progress={recovery.progress}
@@ -555,7 +558,7 @@ export const RecoveryPage: React.FC = () => {
         onRequestDiskAccess={() => void recovery.ensureAdministrator()}
         language={language}
       />
-      </PageContent>
+      </StatusRegion>
       <WorkflowFooter language={language} />
     </PageLayout>
   );

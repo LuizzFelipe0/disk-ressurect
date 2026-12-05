@@ -32,6 +32,7 @@ export function useRecoveryController() {
   const [catalogBuildActive, setCatalogBuildActive] = useState(false);
   const [catalogCancellationRequested, setCatalogCancellationRequested] = useState(false);
   const [expandedDiscoveryResult, setExpandedDiscoveryResult] = useState<ExpandedDiscoveryResult | null>(null);
+  const [expandedDiscoveryAttempted, setExpandedDiscoveryAttempted] = useState(false);
   const [partialExportResult, setPartialExportResult] = useState<PartialExportResult | null>(null);
   const [advancedOperationKind, setAdvancedOperationKind] = useState<"discovery" | "partial" | null>(null);
   const activeAdvancedOperationId = useRef<string | null>(null);
@@ -41,6 +42,7 @@ export function useRecoveryController() {
     selection.clearSelection();
     setRecoveryResult(null);
     setExpandedDiscoveryResult(null);
+    setExpandedDiscoveryAttempted(false);
     setPartialExportResult(null);
   }, [clearBrowser, selection.clearSelection]);
 
@@ -143,6 +145,7 @@ export function useRecoveryController() {
     const operationId = beginOperation();
     activeAdvancedOperationId.current = operationId;
     try {
+      setExpandedDiscoveryAttempted(true);
       const result = await recoveryService.expandedDiscovery(
         source.selectedVolumeId, true, operationId,
       );
@@ -280,7 +283,7 @@ export function useRecoveryController() {
     findPartitions: source.findPartitions, selectVolume: source.selectVolume, buildCatalog,
     chooseOutputDirectory, recover, setExtensionSelected, setMinimumSizeKb, setOutputDirectory,
     ensureAdministrator, backendSessionGeneration, cancelCatalogBuild,
-    expandedDiscoveryResult, partialExportResult, advancedOperationKind,
+    expandedDiscoveryResult, expandedDiscoveryAttempted, partialExportResult, advancedOperationKind,
     runExpandedDiscovery, exportPartial,
     cancelAdvancedOperation,
   };

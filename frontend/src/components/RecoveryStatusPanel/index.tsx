@@ -47,8 +47,9 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
   const [errorDismissed, setErrorDismissed] = React.useState(false);
   React.useEffect(() => setErrorDismissed(false), [error]);
   const percent = getProgressPercent(progress);
-  const hasProgress = Boolean(progress && Number.isFinite(progress.completed)
+  const hasProgress = Boolean(busy && progress && Number.isFinite(progress.completed)
     && Number.isFinite(progress.total) && progress.total > 0);
+  const showProgress = busy && progress !== null;
 
   return (
     <Card size="sm" variant="flat" aria-label={t("recoveryStatus")}>
@@ -60,10 +61,10 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
               {progress!.completed.toLocaleString(language)}/{progress!.total.toLocaleString(language)} · {percent}%
             </ProgressDetails>
           )}
-          {!hasProgress && <ProgressDetails>{t("noProgress")}</ProgressDetails>}
+          {busy && !hasProgress && <ProgressDetails>{t("noProgress")}</ProgressDetails>}
         </StatusMessage>
 
-        <Progress
+        {showProgress && <Progress
           label={t("progress")}
           value={percent}
           indeterminate={Boolean(progress) && !hasProgress}
@@ -71,7 +72,7 @@ export const RecoveryStatusPanel: React.FC<RecoveryStatusPanelProps> = ({
           fillColor="#B6F23C"
           formatValue={(value) => `${value}%`}
           style={progressStyle}
-        />
+        />}
 
         {partitionScanCanResume && selectedDiskNumber && (
           <Button className="brand-button--ghost" variant="ghost" size="md" disabled={busy} onClick={onRetryScan}>
