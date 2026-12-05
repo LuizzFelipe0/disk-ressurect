@@ -609,6 +609,30 @@ class RawContentCarverTests(unittest.TestCase):
         self.assertEqual((), default.png_signature_offsets)
         self.assertNotEqual(first.checkpoint.scan_profile, default.checkpoint.scan_profile)
 
+    def test_jpeg_signature_offsets_are_not_persisted_in_scan_checkpoints(self):
+        disk = FakeDisk(size=8192)
+        first_image = jpeg(b"first")
+        second_image = jpeg(b"second")
+        disk.data[:len(first_image)] = first_image
+        disk.data[4096:4096 + len(second_image)] = second_image
+
+        first = RawContentCarver(disk, chunk_size=512, max_scan_bytes=2048).scan(
+            [(0, disk.size)], collect_jpeg_signatures=True,
+        )
+        self.assertEqual((0,), first.jpeg_signature_offsets)
+        self.assertFalse(hasattr(first.checkpoint, "jpeg_signature_offsets"))
+
+        resumed = RawContentCarver(disk, chunk_size=512, max_scan_bytes=8192).scan(
+            [(0, disk.size)], resume_checkpoint=first.checkpoint,
+            collect_jpeg_signatures=True,
+        )
+        self.assertEqual((4096,), resumed.jpeg_signature_offsets)
+        self.assertFalse(hasattr(resumed.checkpoint, "jpeg_signature_offsets"))
+
+        default = RawContentCarver(disk).scan([(0, disk.size)])
+        self.assertEqual((), default.jpeg_signature_offsets)
+        self.assertNotEqual(first.checkpoint.scan_profile, RawContentCarver._scan_profile())
+
     def test_raising_candidate_limit_resumes_after_saved_candidates_without_duplicates(self):
         disk = FakeDisk(size=8192)
         images = [jpeg(b"first"), jpeg(b"second"), jpeg(b"third")]

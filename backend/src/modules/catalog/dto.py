@@ -11,6 +11,7 @@ class CarvingOptionsDto:
     max_retained_mib: int = 512
     max_candidate_read_mib_per_format: int = 1024
     enable_png_fragment_reconstruction: bool = False
+    enable_jpeg_fragment_reconstruction: bool = False
 
     SCAN_BUDGETS_GIB = (1, 4, 16, 64)
     FILE_COUNT_LIMITS = (256, 512, 1024, 2048, 4096, 8192, 16384)
@@ -47,15 +48,22 @@ class CarvingOptionsDto:
         )
         if not isinstance(enable_png_fragment_reconstruction, bool):
             raise ValueError("carvingOptions.enablePngFragmentReconstruction must be a boolean")
+        enable_jpeg_fragment_reconstruction = payload.get(
+            "enableJpegFragmentReconstruction", False,
+        )
+        if not isinstance(enable_jpeg_fragment_reconstruction, bool):
+            raise ValueError("carvingOptions.enableJpegFragmentReconstruction must be a boolean")
         unknown = set(payload) - {
             "scanBudgetGiB", "maxFiles", "maxRetainedMiB",
             "maxCandidateReadMiBPerFormat", "enablePngFragmentReconstruction",
+            "enableJpegFragmentReconstruction",
         }
         if unknown:
             raise ValueError("carvingOptions contains unsupported fields")
         return cls(
             scan_budget_gib, max_files, max_retained_mib,
             candidate_read_mib_per_format, enable_png_fragment_reconstruction,
+            enable_jpeg_fragment_reconstruction,
         )
 
 

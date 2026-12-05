@@ -59,6 +59,8 @@ class ContentCarveResult:
     cumulative_bytes_scanned: int = 0
     png_signature_offsets: tuple[int, ...] = ()
     png_signature_set_truncated: bool = False
+    jpeg_signature_offsets: tuple[int, ...] = ()
+    jpeg_signature_set_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ class RawContentCarver:
         checkpoint_callback: Callable[[CarvingCheckpoint | None], None] | None = None,
         ranges_truncated: bool = False,
         collect_png_signatures: bool = False,
+        collect_jpeg_signatures: bool = False,
         defer_png_signature_scan: bool = False,
     ) -> ContentCarveResult:
         """Scan half-open physical disk intervals and return validated files.
@@ -160,7 +163,8 @@ class RawContentCarver:
         bytes_per_sector = int(getattr(self.disk, "bytes_per_sector", 512) or 512)
         range_fingerprint = self._range_fingerprint(merged_ranges, disk_size)
         collect_png_signatures = bool(collect_png_signatures)
-        scan_profile = self._scan_profile(collect_png_signatures)
+        collect_jpeg_signatures = bool(collect_jpeg_signatures)
+        scan_profile = self._scan_profile(collect_png_signatures, collect_jpeg_signatures)
         if not self._checkpoint_matches(
             resume_checkpoint, merged_ranges, disk_size, bytes_per_sector,
             range_fingerprint, scan_profile,
@@ -176,6 +180,11 @@ class RawContentCarver:
             collect_png_signatures and resume_checkpoint is not None
             and resume_checkpoint.png_signature_set_truncated
         )
+        # JPEG search inputs remain session scoped; never persist them in a
+        # carving checkpoint. The catalog operation aggregates each page's result.
+        jpeg_signature_offsets = []
+        jpeg_signature_offsets_seen = set()
+        jpeg_signature_set_truncated = False
 
         def make_checkpoint(*args):
             return self._make_checkpoint(
@@ -306,6 +315,15 @@ class RawContentCarver:
                                 png_signature_offsets.append(candidate_offset)
                             else:
                                 png_signature_set_truncated = True
+                                stop_offset = candidate_offset
+                                break
+                    if family == ".jpg" and collect_jpeg_signatures:
+                        if candidate_offset not in jpeg_signature_offsets_seen:
+                            if len(jpeg_signature_offsets) < self.MAX_PNG_SIGNATURE_OFFSETS:
+                                jpeg_signature_offsets_seen.add(candidate_offset)
+                                jpeg_signature_offsets.append(candidate_offset)
+                            else:
+                                jpeg_signature_set_truncated = True
                                 stop_offset = candidate_offset
                                 break
                     candidate_key = (family, candidate_offset)
@@ -462,10 +480,10 @@ class RawContentCarver:
                 cumulative_bytes_scanned + completed, files,
             )
 
-        if (cursor_checkpoint is None and collect_png_signatures
-                and png_signature_offsets and merged_ranges):
-            # Keep the bounded signature window attached to the completed raw
-            # cursor while the opt-in PNG strategies consume it over later calls.
+        if (cursor_checkpoint is None and (collect_png_signatures or collect_jpeg_signatures)
+                and (png_signature_offsets or jpeg_signature_offsets) and merged_ranges):
+            # Keep bounded signature offsets on the completed raw cursor for
+            # the selected format-specific strategies and resumable scans.
             cursor_checkpoint = make_checkpoint(
                 merged_ranges, len(merged_ranges), merged_ranges[-1][1], b"",
                 range_fingerprint, scan_profile, disk_size, bytes_per_sector,
@@ -499,6 +517,8 @@ class RawContentCarver:
             cumulative_bytes_scanned + completed,
             tuple(sorted(png_signature_offsets)),
             png_signature_set_truncated,
+            tuple(sorted(jpeg_signature_offsets)),
+            jpeg_signature_set_truncated,
         )
 
     def _restore_candidates(self, references, ranges, retained_candidate_data=None,
@@ -597,7 +617,7 @@ class RawContentCarver:
         return len(ranges), 0
 
     @classmethod
-    def _scan_profile(cls, collect_png_signatures=False):
+    def _scan_profile(cls, collect_png_signatures=False, collect_jpeg_signatures=False):
         payload = json.dumps(
             [(family, signature.hex(), cls.SIGNATURE_OFFSETS.get(family, 0))
              for family, signature in cls.FORMAT_SIGNATURES],
@@ -606,6 +626,8 @@ class RawContentCarver:
         profile = b"raw-carver-structure-v1:" + payload
         if collect_png_signatures:
             profile += b":png-signatures-v2-paged"
+        if collect_jpeg_signatures:
+            profile += b":jpeg-signatures-v1-paged"
         return hashlib.sha256(profile).hexdigest()
 
     @staticmethod

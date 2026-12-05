@@ -2,6 +2,7 @@ from infrastructure.filesystems.ntfs.readers.file_content_reader import (
     FileContentError,
     NTFSFileContentReader,
 )
+from infrastructure.recovery.jpeg_fragment_content_reader import JPEGFragmentContentReferenceReader
 from infrastructure.recovery.png_fragment_content_reader import PNGFragmentContentReferenceReader
 from modules.recovery.entities import ContentReadError
 from types import SimpleNamespace
@@ -33,25 +34,41 @@ class NTFSContentReferenceReader:
                         source_id == reference.source_id
                         and (validate_source is None or validate_source() == source_id)
                     )
-                hypothesis = SimpleNamespace(
-                    source_identity=reference.source_id,
-                    search_complete=(evidence.get("searchComplete") is True),
-                    search_classification=evidence.get("searchClassification"),
-                    search_id=record.fragment_search_id,
-                    candidate_size_bytes=reference.size_bytes,
-                    candidate_sha256=reference.sha256,
-                    source_ranges=record.fragment_source_ranges,
-                )
-                fragment_reader = PNGFragmentContentReferenceReader(
-                    disk,
-                    reference.source_id,
-                    validator,
-                    (hypothesis,),
-                    volume_start=int(volume.partition_offset),
-                    volume_end=int(volume.partition_offset) + int(volume.partition_size),
-                    eligible_ranges=record.fragment_eligible_ranges,
-                )
-                yield from fragment_reader.iter_chunks(fragment_reader.reference_for(0))
+                if evidence.get("strategy") in {
+                    "jpeg_fragment_reconstruction", "jpeg_exif_thumbnail",
+                }:
+                    fragment_reader = JPEGFragmentContentReferenceReader(
+                        disk, reference.source_id, validator, evidence,
+                        volume_start=int(volume.partition_offset),
+                        volume_end=int(volume.partition_offset) + int(volume.partition_size),
+                        eligible_ranges=record.fragment_eligible_ranges,
+                    )
+                    yield from fragment_reader.iter_chunks(fragment_reader.reference)
+                else:
+                    classification = evidence.get("searchClassification")
+                    if (classification is None
+                            and evidence.get("hypothesisStatus") == "unique_hypothesis_in_scope"
+                            and evidence.get("searchStopReason") == "search_exhausted"):
+                        classification = "unique_structural_hypothesis_in_scope"
+                    hypothesis = SimpleNamespace(
+                        source_identity=reference.source_id,
+                        search_complete=(evidence.get("searchComplete") is True),
+                        search_classification=classification,
+                        search_id=record.fragment_search_id,
+                        candidate_size_bytes=reference.size_bytes,
+                        candidate_sha256=reference.sha256,
+                        source_ranges=record.fragment_source_ranges,
+                    )
+                    fragment_reader = PNGFragmentContentReferenceReader(
+                        disk,
+                        reference.source_id,
+                        validator,
+                        (hypothesis,),
+                        volume_start=int(volume.partition_offset),
+                        volume_end=int(volume.partition_offset) + int(volume.partition_size),
+                        eligible_ranges=record.fragment_eligible_ranges,
+                    )
+                    yield from fragment_reader.iter_chunks(fragment_reader.reference_for(0))
                 return
             content_reader = NTFSFileContentReader(
                 disk,

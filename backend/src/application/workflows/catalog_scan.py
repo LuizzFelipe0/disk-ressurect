@@ -98,6 +98,16 @@ class CatalogScanWorkflow:
                             "totalCandidateRestoreBytesRead", 0,
                         )),
                         "restoreThisOperation": 0,
+                        "jpegSignaturesSeen": 0,
+                        "jpegSignaturesExamined": 0,
+                        "jpegWorkUnits": 0,
+                        "jpegSourceBytes": 0,
+                        "jpegReadOperations": 0,
+                        "jpegElapsedSeconds": 0.0,
+                        "jpegRetainedBytes": 0,
+                        "jpegHypotheses": 0,
+                        "jpegCandidatesAdded": 0,
+                        "jpegStopReason": "pending",
                     }
                 start_index = int((previous_progress or {}).get("nextRangeIndex", 0))
                 latest = self._run_page(
@@ -560,20 +570,41 @@ class CatalogScanWorkflow:
                         png_strategies_enabled = bool(
                             getattr(carving_options, "enable_png_fragment_reconstruction", False)
                         )
-                        if (png_strategies_enabled
-                                and raw_catalog_snapshot.png_recovery_progress is not None):
-                            still_current, fragment_validation_bytes = (
-                                self.catalog_builder.raw_png_recovery_results_are_current(
-                                    carving_source or session_source,
-                                    raw_catalog_snapshot,
-                                    precomputed_carving_ranges,
-                                    volume_start=int(volume.partition_offset),
-                                    volume_end=(int(volume.partition_offset)
-                                                + int(volume.partition_size)),
+                        jpeg_strategy_enabled = bool(getattr(
+                            carving_options, "enable_jpeg_fragment_reconstruction", False,
+                        ))
+                        has_png_progress = (
+                            png_strategies_enabled
+                            and raw_catalog_snapshot.png_recovery_progress is not None
+                        )
+                        if has_png_progress or jpeg_strategy_enabled:
+                            still_current = True
+                            fragment_validation_bytes = 0
+                            jpeg_validation_bytes = 0
+                            if has_png_progress:
+                                still_current, fragment_validation_bytes = (
+                                    self.catalog_builder.raw_png_recovery_results_are_current(
+                                        carving_source or session_source,
+                                        raw_catalog_snapshot,
+                                        precomputed_carving_ranges,
+                                        volume_start=int(volume.partition_offset),
+                                        volume_end=(int(volume.partition_offset)
+                                                    + int(volume.partition_size)),
+                                    )
                                 )
-                            )
+                            if still_current and jpeg_strategy_enabled:
+                                still_current, jpeg_validation_bytes = (
+                                    self.catalog_builder.raw_jpeg_recovery_results_are_current(
+                                        carving_source or session_source,
+                                        raw_catalog_snapshot,
+                                        precomputed_carving_ranges,
+                                        volume_start=int(volume.partition_offset),
+                                        volume_end=(int(volume.partition_offset)
+                                                    + int(volume.partition_size)),
+                                    )
+                                )
                             if still_current:
-                                if fragment_validation_bytes:
+                                if fragment_validation_bytes and has_png_progress:
                                     previous_progress = raw_catalog_snapshot.png_recovery_progress
                                     updated_progress = replace(
                                         previous_progress,
@@ -596,6 +627,31 @@ class CatalogScanWorkflow:
                                     validated_snapshot = replace(
                                         raw_catalog_snapshot,
                                         png_recovery_progress=updated_progress,
+                                        content_carving_summary=updated_summary,
+                                    )
+                                    self.session.update_raw_catalog_snapshot(
+                                        checkpoint_owner,
+                                        checkpoint_identity,
+                                        raw_catalog_snapshot,
+                                        validated_snapshot,
+                                    )
+                                    raw_catalog_snapshot = validated_snapshot
+                                if jpeg_validation_bytes:
+                                    updated_summary = dict(
+                                        raw_catalog_snapshot.content_carving_summary or {},
+                                    )
+                                    jpeg_summary = dict(
+                                        updated_summary.get("jpegFragmentReconstruction") or {},
+                                    )
+                                    jpeg_summary["bytesRead"] = (
+                                        int(jpeg_summary.get("bytesRead", 0))
+                                        + jpeg_validation_bytes
+                                    )
+                                    jpeg_summary["bytesRevalidated"] = jpeg_validation_bytes
+                                    jpeg_summary["revalidationIncludedInSearchBudget"] = False
+                                    updated_summary["jpegFragmentReconstruction"] = jpeg_summary
+                                    validated_snapshot = replace(
+                                        raw_catalog_snapshot,
                                         content_carving_summary=updated_summary,
                                     )
                                     self.session.update_raw_catalog_snapshot(
@@ -763,7 +819,8 @@ class CatalogScanWorkflow:
                         "carving_checkpoint_callback": carving_checkpoint_callback,
                         "phase_callback": phase_callback,
                     }
-                    if getattr(carving_options, "enable_png_fragment_reconstruction", False):
+                    if (getattr(carving_options, "enable_png_fragment_reconstruction", False)
+                            or getattr(carving_options, "enable_jpeg_fragment_reconstruction", False)):
                         build_options["cancellation_requested"] = cancellation_requested
                     if session_cataloging:
                         build_options.update({
@@ -783,6 +840,7 @@ class CatalogScanWorkflow:
                         "range_scope_key": range_scope_key,
                         "range_start_index": range_start_index,
                             "candidate_restore_budget_bytes": candidate_restore_budget_bytes,
+                            "jpeg_operation_budget_usage": operation_budget_usage,
                         })
                     snapshot = self.catalog_builder.build(
                         volume,
@@ -874,6 +932,9 @@ class CatalogScanWorkflow:
                 "maxCandidateReadBytes": candidate_read_mib * 3 * 1024**2,
                 "enablePngFragmentReconstruction": bool(getattr(
                     carving_options, "enable_png_fragment_reconstruction", False,
+                )),
+                "enableJpegFragmentReconstruction": bool(getattr(
+                    carving_options, "enable_jpeg_fragment_reconstruction", False,
                 )),
                 "sessionMaxCandidates": int(getattr(
                     self.session, "MAX_RAW_SESSION_CANDIDATES", 16384,
@@ -1011,6 +1072,9 @@ class CatalogScanWorkflow:
             )),
             "pngReconstruction": bool(getattr(
                 carving_options, "enable_png_fragment_reconstruction", False,
+            )),
+            "jpegReconstruction": bool(getattr(
+                carving_options, "enable_jpeg_fragment_reconstruction", False,
             )),
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

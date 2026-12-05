@@ -1,0 +1,360 @@
+"""Synthetic catalog-to-extraction coverage for opt-in JPEG reconstruction."""
+
+from __future__ import annotations
+
+import hashlib
+from io import BytesIO
+import os
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_jpeg_bifragment_reconstruction import CLUSTER, _split_forward, jpeg_fixture
+from test_jpeg_orphan_partial_recovery import jpeg_bytes, parent_with_thumbnail
+
+from infrastructure.carving.content_carver import RawContentCarver
+from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
+from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
+from infrastructure.recovery.extractor import Extractor
+from modules.catalog.dto import CarvingOptionsDto
+from modules.disk.entities import NTFSVolume
+
+
+SOURCE_ID = "physical-device:7"
+
+
+class MemoryDisk:
+    def __init__(self, data: bytes, *, changed_identity: bool = False):
+        self.data = bytes(data)
+        self.size = len(self.data)
+        self.bytes_per_sector = 512
+        self.closed = False
+        self.changed_identity = changed_identity
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        return self.data[offset:offset + size]
+
+    def validate_source(self):
+        return SOURCE_ID + ("-changed" if self.changed_identity else "")
+
+    def close(self):
+        self.closed = True
+
+
+def _progressive_jpeg() -> bytes:
+    rng = random.Random(815)
+    pixels = bytes(rng.randrange(256) for _ in range(160 * 128 * 3))
+    image = Image.frombytes("RGB", (160, 128), pixels)
+    output = BytesIO()
+    image.save(output, "JPEG", quality=84, progressive=True, optimize=False)
+    return output.getvalue()
+
+
+def _catalog(data: bytes, *, enabled: bool, changed_identity: bool = False,
+             builder_type=CatalogBuilder, cancelled=None, operation_budget=None):
+    builder_disks = []
+
+    def disk_factory(_disk_number):
+        disk = MemoryDisk(data, changed_identity=changed_identity)
+        builder_disks.append(disk)
+        return disk
+
+    volume = NTFSVolume(7, 1, 0, len(data), 512, CLUSTER, 1024, 0, 0, ())
+    builder = builder_type(disk_factory)
+    snapshot = builder.build(
+        volume,
+        include_orphaned=True,
+        precomputed_orphans={},
+        precomputed_carving_ranges=((0, len(data)),),
+        carving_options=CarvingOptionsDto(
+            enable_jpeg_fragment_reconstruction=enabled,
+        ),
+        cancellation_requested=cancelled,
+        jpeg_operation_budget_usage=operation_budget,
+    )
+    return builder, snapshot, volume, builder_disks
+
+
+class JPEGReconstructionIntegrationTests(unittest.TestCase):
+    def test_opt_in_reconstructs_and_extracts_a_candidate_missed_by_contiguous_carving(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        self.assertGreater(len(original), CLUSTER * 3)
+        fragmented, _oracle_continuation = _split_forward(original)
+        contiguous = RawContentCarver(MemoryDisk(fragmented)).scan(((0, len(fragmented)),))
+        self.assertFalse(any(item.data == original for item in contiguous.files))
+        self.assertEqual(1, len(contiguous.files))
+
+        builder, snapshot, _volume, opened = _catalog(fragmented, enabled=True)
+        candidates = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and "fragment_reconstruction" in node.candidate.discovery_methods
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+        ]
+        self.assertEqual(1, len(candidates))
+        node = candidates[0]
+        self.assertEqual("unknown", node.candidate.integrity_state)
+        self.assertEqual("unique_structural_hypothesis_in_scope",
+                         node.properties["fragmentReconstruction"]["searchClassification"])
+        self.assertEqual("search_exhausted", snapshot.content_carving_summary[
+            "jpegFragmentReconstruction"]["stopReason"])
+        self.assertEqual(2, node.properties["fragmentReconstruction"]["extentCount"])
+
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(fragmented), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            recovered_count = extractor.extract(destination)
+            recovered_paths = [
+                os.path.join(root, name)
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            ]
+            self.assertEqual(recovered_count, len(recovered_paths))
+            recovered_hashes = {
+                hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                for path in recovered_paths
+            }
+
+        # The expected bytes and hash are test-oracle data only.
+        expected_hash = hashlib.sha256(original).hexdigest()
+        self.assertNotIn(expected_hash, {
+            hashlib.sha256(item.data).hexdigest() for item in contiguous.files
+        })
+        self.assertIn(expected_hash, recovered_hashes)
+        self.assertEqual(2, recovered_count)
+        self.assertEqual(1, len(recovered_hashes - {expected_hash}))
+        self.assertTrue(all(disk.closed for disk in opened))
+
+    def test_reconstruction_is_disabled_by_default_and_progressive_jpeg_stays_contiguous(self):
+        original = _progressive_jpeg()
+        self.assertGreater(len(original), CLUSTER * 2)
+        contiguous = RawContentCarver(MemoryDisk(original)).scan(((0, len(original)),))
+        self.assertTrue(any(item.data == original for item in contiguous.files))
+
+        builder, snapshot, _volume, _opened = _catalog(original, enabled=False)
+        self.assertNotIn("jpegFragmentReconstruction", snapshot.content_carving_summary)
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            in {"jpeg_fragment_reconstruction", "jpeg_exif_thumbnail"}
+            for node in snapshot.catalog.nodes.values()
+        ))
+
+        _builder, advanced_snapshot, _volume, _opened = _catalog(original, enabled=True)
+        advanced_summary = advanced_snapshot.content_carving_summary[
+            "jpegFragmentReconstruction"
+        ]
+        self.assertGreater(advanced_summary["unsupportedCandidates"], 0)
+        self.assertEqual("unknown", advanced_summary["integrity"])
+        self.assertTrue(any(
+            node.candidate is not None
+            and node.name.startswith("Carved_")
+            and node.name.casefold().endswith(".jpg")
+            for node in advanced_snapshot.catalog.nodes.values()
+        ))
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for node in advanced_snapshot.catalog.nodes.values()
+        ))
+
+    def test_resource_limited_search_does_not_publish_a_unique_candidate(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        fragmented, _oracle_continuation = _split_forward(original)
+        with patch.object(CatalogBuilder, "JPEG_ADVANCED_MAX_WORK_UNITS", 1):
+            _builder, snapshot, _volume, _opened = _catalog(fragmented, enabled=True)
+        summary = snapshot.content_carving_summary["jpegFragmentReconstruction"]
+        self.assertNotEqual("search_exhausted", summary["stopReason"])
+        self.assertEqual("inconclusive_search", summary["classification"])
+        self.assertEqual(0, summary["catalogCandidatesAdded"])
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for node in snapshot.catalog.nodes.values()
+        ))
+
+    def test_missing_prior_signature_history_is_inconclusive_not_unique(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        fragmented, _oracle_continuation = _split_forward(original)
+        _builder, snapshot, _volume, _opened = _catalog(
+            fragmented,
+            enabled=True,
+            operation_budget={"jpegSignatureHistoryComplete": False},
+        )
+        summary = snapshot.content_carving_summary["jpegFragmentReconstruction"]
+        self.assertEqual("signature_history_incomplete", summary["stopReason"])
+        self.assertEqual("inconclusive_search", summary["classification"])
+        self.assertFalse(summary["scopeComplete"])
+        self.assertEqual(0, summary["catalogCandidatesAdded"])
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for node in snapshot.catalog.nodes.values()
+        ))
+
+    def test_competing_structural_hypotheses_remain_ambiguous_and_unpublished(self):
+        original = jpeg_fixture(seed=721, quality=84)
+        cut = CLUSTER * 2
+        fragmented = bytearray(original[:cut])
+        fragmented.extend(b"\xa5" * (CLUSTER * 3 - len(fragmented)))
+        fragmented.extend(original[cut:])
+        fragmented.extend(b"\x5a" * ((CLUSTER - len(fragmented) % CLUSTER) % CLUSTER))
+        fragmented.extend(original[cut:])
+        fragmented = bytes(fragmented)
+        _builder, snapshot, _volume, _opened = _catalog(fragmented, enabled=True)
+        summary = snapshot.content_carving_summary["jpegFragmentReconstruction"]
+        self.assertEqual("ambiguous", summary["classification"])
+        self.assertEqual("ambiguous", summary["stopReason"])
+        self.assertGreaterEqual(summary["structuralHypotheses"], 1)
+        self.assertEqual(0, summary["catalogCandidatesAdded"])
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for node in snapshot.catalog.nodes.values()
+        ))
+
+    def test_referenced_exif_thumbnail_is_published_as_an_unverified_component(self):
+        thumbnail = jpeg_bytes((37, 25), 59)
+        _original_parent, damaged_parent, _oracle_offset = parent_with_thumbnail(
+            thumbnail, damage="overwrite",
+        )
+        contiguous = RawContentCarver(MemoryDisk(damaged_parent)).scan(
+            ((0, len(damaged_parent)),),
+        )
+        thumbnail_hash = hashlib.sha256(thumbnail).hexdigest()
+        self.assertNotIn(thumbnail_hash, {
+            hashlib.sha256(item.data).hexdigest() for item in contiguous.files
+        })
+        builder, snapshot, _volume, _opened = _catalog(damaged_parent, enabled=True)
+        summary = snapshot.content_carving_summary["jpegFragmentReconstruction"]
+        self.assertEqual("extracted", summary["thumbnailOutcomes"][0]["status"])
+        nodes = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_exif_thumbnail"
+        ]
+        self.assertEqual(1, len(nodes))
+        self.assertEqual("unknown", nodes[0].candidate.integrity_state)
+        self.assertEqual("unknown", nodes[0].properties["fragmentReconstruction"][
+            "historicalIntegrity"])
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(damaged_parent), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            extractor.extract(destination)
+            recovered_hashes = {
+                hashlib.sha256(Path(os.path.join(root, name)).read_bytes()).hexdigest()
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            }
+        self.assertIn(thumbnail_hash, recovered_hashes)
+
+    def test_option_contract_is_false_by_default_and_boolean_only(self):
+        self.assertFalse(CarvingOptionsDto.from_payload({}).enable_jpeg_fragment_reconstruction)
+        self.assertTrue(CarvingOptionsDto.from_payload({
+            "enableJpegFragmentReconstruction": True,
+        }).enable_jpeg_fragment_reconstruction)
+        with self.assertRaises(ValueError):
+            CarvingOptionsDto.from_payload({"enableJpegFragmentReconstruction": 1})
+
+    def test_cancellation_stops_before_publishing_fragment_candidates(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        fragmented, _oracle_continuation = _split_forward(original)
+        _builder, snapshot, _volume, _opened = _catalog(
+            fragmented, enabled=True, cancelled=lambda: True,
+        )
+        summary = snapshot.content_carving_summary["jpegFragmentReconstruction"]
+        self.assertEqual("cancelled", summary["classification"])
+        self.assertEqual("cancelled", summary["stopReason"])
+        self.assertEqual(0, summary["catalogCandidatesAdded"])
+        self.assertFalse(any(
+            node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for node in snapshot.catalog.nodes.values()
+        ))
+
+    def test_source_identity_change_rejects_catalog_references_before_output(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        fragmented, _oracle_continuation = _split_forward(original)
+        builder, snapshot, _volume, _opened = _catalog(fragmented, enabled=True)
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(fragmented, changed_identity=True),
+            builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            self.assertEqual(0, extractor.extract(destination))
+            self.assertEqual([], [
+                name for _root, _directories, names in os.walk(destination) for name in names
+            ])
+        self.assertTrue(extractor.results)
+        self.assertTrue(all(item.status == "invalid_data" for item in extractor.results))
+
+    def test_source_byte_change_after_catalog_publication_fails_digest_check(self):
+        original = jpeg_fixture(seed=181, quality=78)
+        fragmented, _oracle_continuation = _split_forward(original)
+        builder, snapshot, _volume, _opened = _catalog(fragmented, enabled=True)
+        candidate = next(
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+        )
+        first_range_start = candidate.properties["fragmentReconstruction"]["sourceRanges"][0][0]
+        changed = bytearray(fragmented)
+        changed[first_range_start] ^= 0x01
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(bytes(changed)), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            recovered_count = extractor.extract(destination)
+            recovered_paths = [
+                os.path.join(root, name)
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            ]
+            recovered_hashes = {
+                hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                for path in recovered_paths
+            }
+        self.assertEqual(recovered_count, len(recovered_paths))
+        self.assertTrue(any(
+            item.status == "content_mismatch"
+            and (item.node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+            for item in extractor.results
+        ))
+        self.assertNotIn(hashlib.sha256(original).hexdigest(), recovered_hashes)
+
+
+if __name__ == "__main__":
+    unittest.main()

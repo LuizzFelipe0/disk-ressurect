@@ -95,6 +95,7 @@ class DeepScanRepositoryTests(unittest.TestCase):
             repository = JsonDeepScanRepository(path, disk_mapper=safe_test_disk_mapper)
             repository.save(disk, [])
             repository.save_carving_checkpoint(disk, volume, checkpoint)
+            serialized = JsonDeepScanRepository._serialize_carving_checkpoint(checkpoint)
             restored = JsonDeepScanRepository(
                 path, disk_mapper=safe_test_disk_mapper,
             ).load_carving_checkpoint(disk, volume)
@@ -102,6 +103,8 @@ class DeepScanRepositoryTests(unittest.TestCase):
             self.assertIsNone(repository.load_carving_checkpoint(disk, volume))
 
         self.assertEqual(restored, checkpoint)
+        self.assertNotIn("jpegSignatureOffsets", serialized)
+        self.assertNotIn("jpegSignatureSetTruncated", serialized)
 
     def test_carving_checkpoint_is_scoped_to_disk_and_volume_identity(self):
         volume = NTFSVolume(

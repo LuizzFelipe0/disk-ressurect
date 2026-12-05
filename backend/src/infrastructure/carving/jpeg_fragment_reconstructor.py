@@ -444,10 +444,14 @@ class JPEGFragmentReconstructor:
                                     second = JPEGFragmentReference(
                                         continuation, eoi + 2, prefix_length,
                                     )
-                                    hypotheses.append(JPEGReconstructionHypothesis(
-                                        candidate, (first, second), validation,
-                                    ))
-                                    counters["retained"] = retained
+                                    added = self._append_normalized_hypothesis(
+                                        hypotheses,
+                                        JPEGReconstructionHypothesis(
+                                            candidate, (first, second), validation,
+                                        ),
+                                    )
+                                    if added:
+                                        counters["retained"] = retained
                                     if len(hypotheses) > 1:
                                         stop_reason = "ambiguous"
                                         raise _SearchStop
@@ -854,17 +858,21 @@ class JPEGFragmentReconstructor:
                                         if retained > self.limits.max_retained_bytes:
                                             stop_reason = "retained_memory_limit"
                                             raise _SearchStop
-                                        hypotheses.append(JPEGReconstructionHypothesis(
-                                            candidate,
-                                            (
+                                        added = self._append_normalized_hypothesis(
+                                            hypotheses,
+                                            JPEGReconstructionHypothesis(
+                                                candidate,
+                                                (
                                                 JPEGFragmentReference(signature_offset, prefix_length, 0),
                                                 JPEGFragmentReference(middle_start, middle_length, prefix_length),
                                                 JPEGFragmentReference(tail_start, eoi + 2,
                                                                       len(logical_prefix)),
+                                                ),
+                                                validation,
                                             ),
-                                            validation,
-                                        ))
-                                        counters["retained"] = retained
+                                        )
+                                        if added:
+                                            counters["retained"] = retained
                                         if len(hypotheses) > 1:
                                             stop_reason = "ambiguous"
                                             raise _SearchStop
@@ -941,6 +949,46 @@ class JPEGFragmentReconstructor:
 
     def _identity(self) -> str:
         return str(self.source.identity)
+
+    @staticmethod
+    def _append_normalized_hypothesis(hypotheses, hypothesis) -> bool:
+        """Deduplicate extent splits that describe the same contiguous ranges."""
+        merged = []
+        for fragment in hypothesis.fragments:
+            if (merged
+                    and merged[-1].physical_offset + merged[-1].physical_length
+                    == fragment.physical_offset
+                    and merged[-1].logical_offset + merged[-1].physical_length
+                    == fragment.logical_offset):
+                previous = merged[-1]
+                merged[-1] = JPEGFragmentReference(
+                    previous.physical_offset,
+                    previous.physical_length + fragment.physical_length,
+                    previous.logical_offset,
+                )
+            else:
+                merged.append(fragment)
+        # A contiguous candidate is already handled by the ordinary carver;
+        # it does not establish a fragment-recovery gain.
+        if len(merged) < 2:
+            return False
+        normalized = JPEGReconstructionHypothesis(
+            hypothesis.data, tuple(merged), hypothesis.validation,
+            hypothesis.historical_integrity,
+        )
+        identity = tuple(
+            (item.logical_offset, item.physical_offset, item.physical_length)
+            for item in normalized.fragments
+        )
+        if any(
+            existing.data == normalized.data
+            and tuple((item.logical_offset, item.physical_offset, item.physical_length)
+                      for item in existing.fragments) == identity
+            for existing in hypotheses
+        ):
+            return False
+        hypotheses.append(normalized)
+        return True
 
     def _validate_ranges(
         self,
