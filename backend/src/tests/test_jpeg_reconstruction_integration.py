@@ -198,6 +198,55 @@ class JPEGReconstructionIntegrationTests(unittest.TestCase):
         self.assertEqual(source_hash_before, hashlib.sha256(fragmented).digest())
         self.assertTrue(all(disk.closed for disk in opened))
 
+    def test_integrated_restart_enabled_jpeg_is_reconstructed_and_extracted(self):
+        original = _jpeg_fixture(
+            width=96, height=96, seed=771, quality=94,
+            subsampling=2, restart_blocks=4,
+        )
+        with Image.open(BytesIO(original)) as image:
+            image.load()
+        fragmented, _oracle_continuation = _split_forward(original)
+        source_hash_before = hashlib.sha256(fragmented).digest()
+
+        contiguous = RawContentCarver(MemoryDisk(fragmented)).scan(((0, len(fragmented)),))
+        self.assertFalse(any(item.data == original for item in contiguous.files))
+
+        builder, snapshot, _volume, opened = _catalog(fragmented, enabled=True)
+        candidates = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+        ]
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("search_exhausted", snapshot.content_carving_summary[
+            "jpegFragmentReconstruction"]["stopReason"])
+
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(fragmented), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            recovered_count = extractor.extract(destination)
+            recovered_hashes = {
+                hashlib.sha256(Path(os.path.join(root, name)).read_bytes()).digest()
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            }
+
+        expected_hash = hashlib.sha256(original).digest()
+        self.assertNotIn(expected_hash, {
+            hashlib.sha256(item.data).digest() for item in contiguous.files
+        })
+        self.assertIn(expected_hash, recovered_hashes)
+        self.assertGreaterEqual(recovered_count, 1)
+        self.assertEqual("unknown", candidates[0].candidate.integrity_state)
+        self.assertEqual(source_hash_before, hashlib.sha256(fragmented).digest())
+        self.assertTrue(all(disk.closed for disk in opened))
+
     def test_reconstruction_is_disabled_by_default_and_progressive_jpeg_stays_contiguous(self):
         original = _progressive_jpeg()
         self.assertGreater(len(original), CLUSTER * 2)
