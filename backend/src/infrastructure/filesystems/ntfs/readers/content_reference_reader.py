@@ -26,6 +26,35 @@ class NTFSContentReferenceReader:
             if validate_source is not None and validate_source() != reference.source_id:
                 raise ValueError("Storage source changed since the catalog was built")
             record = file_node.record
+            raw_ranges = tuple(getattr(record, "raw_source_ranges", ()) or ())
+            if raw_ranges:
+                volume_start = int(volume.partition_offset)
+                volume_end = volume_start + int(volume.partition_size)
+                if (len(raw_ranges) != 1 or len(raw_ranges[0]) != 2):
+                    raise ContentReadError(
+                        "invalid_content_reference",
+                        "Carved source reference must contain one contiguous range",
+                    )
+                start, end = (int(value) for value in raw_ranges[0])
+                if (start < volume_start or end <= start or end > volume_end
+                        or end - start != int(reference.size_bytes)):
+                    raise ContentReadError(
+                        "data_run_out_of_volume",
+                        "Carved source range is outside the selected volume or has an invalid size",
+                    )
+                chunk_size = NTFSFileContentReader.READ_CHUNK_SIZE
+                cursor = start
+                while cursor < end:
+                    request_size = min(chunk_size, end - cursor)
+                    chunk = disk.read_at(cursor, request_size)
+                    if len(chunk) != request_size:
+                        raise ContentReadError(
+                            "incomplete_read",
+                            f"Read {len(chunk)} of {request_size} bytes at disk offset {cursor}",
+                        )
+                    yield chunk
+                    cursor += request_size
+                return
             if record.fragment_source_ranges:
                 evidence = record.fragment_reconstruction_evidence or {}
                 validator = self.identity_validator

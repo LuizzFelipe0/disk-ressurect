@@ -52,6 +52,7 @@ class AdditionalFormatCandidate:
     extension: str
     size_bytes: int
     validation_scope: str
+    support_status: str = "supported"
 
 
 def find_additional_signatures(data: bytes, start: int = 0) -> tuple[tuple[str, int], ...]:
@@ -597,6 +598,36 @@ def _iso_single(children, kind):
     return found[0] if len(found) == 1 else None
 
 
+def _has_bounded_fragmented_movie(data, moov_boxes, moof_boxes, counter):
+    """Recognize a bounded moof-based shape without validating its media samples."""
+    if len(moov_boxes) != 1 or not moof_boxes:
+        return False
+    moov_children = _iso_children(data, moov_boxes[0][1], moov_boxes[0][2], 1, counter)
+    if moov_children is None or not any(box[0] == b"trak" for box in moov_children):
+        return False
+    mvex = _iso_single(moov_children, b"mvex")
+    mvex_children = _iso_children(data, mvex[1], mvex[2], 2, counter) if mvex else None
+    if not mvex_children or not any(box[0] == b"trex" for box in mvex_children):
+        return False
+    for moof in moof_boxes:
+        children = _iso_children(data, moof[1], moof[2], 1, counter)
+        if children is None or _iso_single(children, b"mfhd") is None:
+            return False
+        trafs = [box for box in children if box[0] == b"traf"]
+        if not trafs:
+            return False
+        for traf in trafs:
+            traf_children = _iso_children(data, traf[1], traf[2], 2, counter)
+            if traf_children is None:
+                return False
+            tfhd = _iso_single(traf_children, b"tfhd")
+            truns = [box for box in traf_children if box[0] == b"trun"]
+            if (tfhd is None or not truns
+                    or any(box[2] - box[1] < 8 for box in truns)):
+                return False
+    return True
+
+
 def _iso_fullbox(data, box):
     if box[2] - box[1] < 4:
         return None
@@ -757,8 +788,16 @@ def _validate_iso_bmff(data) -> AdditionalFormatCandidate | None:
     mdat_ranges = tuple((box[1], box[2]) for box in top_level if box[0] == b"mdat")
     moov_boxes = [box for box in top_level if box[0] == b"moov"]
     moof_boxes = [box for box in top_level if box[0] == b"moof"]
-    if not mdat_ranges or not moov_boxes or moof_boxes:
+    if not mdat_ranges or not moov_boxes:
         return None
+    if moof_boxes:
+        if not _has_bounded_fragmented_movie(data, moov_boxes, moof_boxes, counter):
+            return None
+        return AdditionalFormatCandidate(
+            movie_extension, len(data),
+            "Bounded moof-based ISO-BMFF shape recognized; fragment sample tables and media payloads are unsupported and unvalidated",
+            support_status="unsupported",
+        )
 
     track_count = 0
     sample_tables = []

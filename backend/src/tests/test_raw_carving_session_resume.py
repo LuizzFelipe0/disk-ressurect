@@ -19,6 +19,7 @@ from application.workflows.catalog_continuation import range_collection_byte_cap
 from application.workflows.catalog_scan import CatalogScanWorkflow
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
+from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
 from modules.catalog.dto import CarvingOptionsDto
 from modules.disk.entities import NTFSVolume
 from modules.storage.entities import StorageSource
@@ -499,25 +500,16 @@ class RawCarvingSessionResumeTests(unittest.TestCase):
             if node.candidate is not None
             and "content_carving" in node.candidate.discovery_methods
         ]
-        recovered_content = {
-            node.candidate.content_reference.reference_id:
-                harness.builder.content_reference_store.resolve(
-                    node.candidate.content_reference.reference_id,
-                )[2].record.resident_data
-            for node in candidates
-        }
-
-        class ResidentCandidateReader:
-            def iter_chunks(self, reference):
-                yield recovered_content[reference.reference_id]
-
         class SafeSyntheticOutputGuard:
             def validate_source(self, _output_directory, _source):
                 return None
 
         workflow = make_recovery_workflow(
             output_guard=SafeSyntheticOutputGuard(),
-            content_reader_factory=lambda _source: ResidentCandidateReader(),
+            content_reader_factory=lambda source: NTFSContentReferenceReader(
+                harness.source_factory.open_reader,
+                harness.builder.content_reference_store,
+            ),
         )
         with tempfile.TemporaryDirectory() as output_directory:
             extraction = workflow.extract_selection(
@@ -822,8 +814,18 @@ class RawCarvingSessionResumeTests(unittest.TestCase):
         _, _, retained_node = harness.builder.content_reference_store.resolve(
             old_candidate.content_reference.reference_id,
         )
+        self.assertEqual(retained_node.record.resident_data, None)
+        self.assertEqual(len(retained_node.record.raw_source_ranges), 1)
+        raw_start, raw_end = retained_node.record.raw_source_ranges[0]
+        self.assertEqual(raw_end - raw_start, retained_node.record.file_size)
         self.assertEqual(
-            hashlib.sha256(retained_node.record.resident_data).hexdigest(),
+            retained_node.record.raw_source_ranges,
+            ((raw_start, raw_end),),
+        )
+        self.assertEqual(
+            hashlib.sha256(
+                harness.source_factory.data[raw_start:raw_end],
+            ).hexdigest(),
             old_candidate.content_reference.sha256,
         )
 

@@ -43,6 +43,7 @@ class _CompactContentRecord:
         "data_attribute_flags", "data_unsupported_reason",
         "is_metadata_consistent", "data_extent_resolution",
         "data_extent_count", "data_extent_resolution_reason",
+        "raw_source_ranges",
         "fragment_source_ranges", "fragment_eligible_ranges",
         "fragment_search_id", "fragment_reconstruction_evidence",
     )
@@ -50,7 +51,13 @@ class _CompactContentRecord:
     def __init__(self, record):
         self.file_size = int(getattr(record, "file_size", 0))
         self.data_is_complete = bool(getattr(record, "data_is_complete", True))
+        self.raw_source_ranges = tuple(
+            tuple(int(value) for value in item)
+            for item in (getattr(record, "raw_source_ranges", ()) or ())
+        )
         resident_data = getattr(record, "resident_data", None)
+        if self.raw_source_ranges:
+            resident_data = None
         self.resident_data = None if resident_data is None else bytes(resident_data)
         self.data_runs = tuple(tuple(run) for run in (getattr(record, "data_runs", ()) or ()))
         self.data_attribute_flags = int(getattr(record, "data_attribute_flags", 0))

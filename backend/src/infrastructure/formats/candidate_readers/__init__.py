@@ -36,5 +36,8 @@ def candidate_extension(reader_id, family, data):
     """Resolve a candidate's extension without format branches in the scanner."""
     if reader_id in _ADDITIONAL_CLASSIFIER_IDS:
         result = validate_additional_candidate(data)
-        return result.extension if result is not None else None
+        return (
+            result.extension if result is not None and result.support_status == "supported"
+            else None
+        )
     return family

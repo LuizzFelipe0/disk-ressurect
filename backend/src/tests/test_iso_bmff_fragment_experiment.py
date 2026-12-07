@@ -6,12 +6,22 @@ import hashlib
 import os
 import struct
 import sys
+import tempfile
+import tracemalloc
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.formats.additional import validate_additional_candidate
+from infrastructure.filesystems.ntfs.catalog_builder import CarvedContentRecord
+from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
+from infrastructure.filesystems.ntfs.readers.content_reference_store import NTFSContentReferenceStore
+from infrastructure.recovery.extractor import Extractor
+from modules.catalog.entities import CatalogNode
+from modules.recovery.entities import ContentReference, RecoveryCandidate
+from modules.storage.entities import StorageSource
 
 
 def _box(kind, payload):
@@ -36,16 +46,38 @@ def _movie(sample_data):
     return ftyp + moov + _box(b"mdat", sample_data), sample_offset
 
 
+def _fragmented_movie_shape():
+    def fullbox(kind, payload):
+        return _box(kind, b"\x00" * 4 + payload)
+
+    ftyp = _box(b"ftyp", b"isom\x00\x00\x00\x00isom")
+    trak = _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", b""))))
+    trex = fullbox(b"trex", b"\x00\x00\x00\x01" + b"\x00" * 16)
+    moov = _box(b"moov", trak + _box(b"mvex", trex))
+    mfhd = fullbox(b"mfhd", b"\x00\x00\x00\x01")
+    tfhd = fullbox(b"tfhd", b"\x00\x00\x00\x01")
+    trun = fullbox(b"trun", b"\x00\x00\x00\x01")
+    moof = _box(b"moof", mfhd + _box(b"traf", tfhd + trun))
+    return ftyp + moov + moof + _box(b"mdat", b"synthetic sample")
+
+
 class _MemoryDisk:
     def __init__(self, data):
         self.data = bytes(data)
         self.size = len(self.data)
         self.bytes_read = 0
+        self.bytes_requested = 0
+        self.read_operations = 0
 
     def read_at(self, offset, size):
+        self.read_operations += 1
+        self.bytes_requested += size
         chunk = self.data[offset:offset + size]
         self.bytes_read += len(chunk)
         return chunk
+
+    def close(self):
+        return None
 
 
 class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
@@ -148,6 +180,119 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         result = validate_additional_candidate(candidate)
 
         self.assertIsNone(result)
+
+    def test_bounded_fragmented_movie_is_unsupported_and_not_carved(self):
+        candidate = _fragmented_movie_shape()
+
+        validation = validate_additional_candidate(candidate)
+        self.assertEqual(".mp4", validation.extension)
+        self.assertEqual("unsupported", validation.support_status)
+
+        result = RawContentCarver(_MemoryDisk(candidate)).scan(((0, len(candidate)),))
+        self.assertFalse(any(item.extension == ".mp4" for item in result.files))
+
+    def test_bounded_33_mib_candidate_streams_from_source_after_cataloging(self):
+        sample_size = 33 * 1024 * 1024
+        sample = bytes(sample_size)
+        original, _sample_offset = _movie(sample)
+        del sample
+        expected_sha256 = hashlib.sha256(original).hexdigest()
+        disk = _MemoryDisk(original)
+
+        default = RawContentCarver(disk).scan(((0, len(original)),))
+        default_stats = {item.extension: item for item in default.format_stats}[".mp4"]
+        self.assertEqual((), tuple(item for item in default.files if item.extension == ".mp4"))
+        self.assertTrue(default_stats.file_size_limit_reached)
+
+        candidate_limit = 40 * 1024 * 1024
+        disk.bytes_read = disk.bytes_requested = disk.read_operations = 0
+        tracemalloc.start()
+        extended = RawContentCarver(
+            disk,
+            max_file_bytes=candidate_limit,
+            max_total_file_bytes=candidate_limit,
+            max_candidate_read_bytes=candidate_limit,
+            max_candidate_read_bytes_per_format=candidate_limit,
+            max_scan_bytes=len(original),
+            max_files=1,
+        ).scan(((0, len(original)),))
+        _current_bytes, peak_python_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        movies = [item for item in extended.files if item.extension == ".mp4"]
+        self.assertEqual(1, len(movies))
+        carved = movies[0]
+        self.assertEqual(len(original), carved.size_bytes)
+        self.assertEqual(len(original), extended.candidate_bytes_read)
+        self.assertLess(peak_python_bytes, 256 * 1024 * 1024)
+
+        source = StorageSource(
+            "synthetic-large-source", "raw_image", "synthetic source", disk.size, 512,
+        )
+        volume = SimpleNamespace(partition_offset=0, partition_size=disk.size)
+        candidate_id = "synthetic-large-movie"
+        content_digest = hashlib.sha256(carved.data).hexdigest()
+        reference = ContentReference(candidate_id, source.source_id, len(carved.data), content_digest)
+        record = CarvedContentRecord(
+            index=-1,
+            offset=carved.offset,
+            name=f"Carved_{carved.offset:016X}.mp4",
+            resident_data=carved.data,
+            file_size=len(carved.data),
+            raw_source_ranges=((carved.offset, carved.offset + len(carved.data)),),
+        )
+        store = NTFSContentReferenceStore()
+        store.begin_catalog()
+        store.register(candidate_id, source, volume, SimpleNamespace(record=record))
+        store.commit_catalog()
+        _stored_source, _stored_volume, stored_node = store.resolve(candidate_id)
+        self.assertIsNone(stored_node.record.resident_data)
+        bytes_read_before_extraction = disk.bytes_read
+
+        recovery_candidate = RecoveryCandidate(
+            candidate_id=candidate_id,
+            source_id=source.source_id,
+            volume_id="synthetic-volume",
+            name=record.name,
+            original_path=record.name,
+            size_bytes=reference.size_bytes,
+            filesystem_id="ntfs",
+            discovery_methods=("content_carving",),
+            evidence=(),
+            integrity_state="validated",
+            recoverability="recoverable",
+            content_reference=reference,
+        )
+        node = CatalogNode(candidate_id, record.name, record.name, False, len(carved.data), recovery_candidate)
+        extractor = Extractor(
+            source,
+            (node,),
+            content_reader=NTFSContentReferenceReader(lambda _source: disk, store),
+        )
+        extractor.set_filters(exts=[".mp4"], min_kb=0)
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo_root) as output_directory:
+            recovered_count = extractor.extract(output_directory, (node,))
+            self.assertEqual(1, recovered_count)
+            recovered_path = os.path.join(output_directory, record.name)
+            digest = hashlib.sha256()
+            with open(recovered_path, "rb") as recovered_file:
+                for chunk in iter(lambda: recovered_file.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            self.assertEqual(expected_sha256, digest.hexdigest())
+
+        self.assertEqual(len(original), reference.size_bytes)
+        self.assertEqual(len(original), disk.bytes_read - bytes_read_before_extraction)
+        self.assertEqual(expected_sha256, hashlib.sha256(disk.data).hexdigest())
+        if os.environ.get("DISK_RESSURECT_TEST_METRICS") == "1":
+            print(
+                "LARGE_MEDIA_METRICS "
+                f"logical_bytes={len(original)} candidate_bytes_read={extended.candidate_bytes_read} "
+                f"scan_bytes={extended.bytes_scanned} extraction_bytes={len(original)} "
+                f"source_bytes_requested={disk.bytes_requested} source_bytes_returned={disk.bytes_read} "
+                f"unique_source_coverage_bytes={len(original)} read_operations={disk.read_operations} "
+                f"peak_tracemalloc_bytes={peak_python_bytes}"
+            )
 
 
 if __name__ == "__main__":

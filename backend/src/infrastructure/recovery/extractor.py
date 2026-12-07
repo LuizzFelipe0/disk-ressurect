@@ -108,11 +108,25 @@ class Extractor:
             if not self.signature_validator.matches(extension, bytes(header)):
                 return ExtractionResult(node, "signature_mismatch", "File header does not match its extension", bytes_written)
 
-            container_error = self.signature_validator.validate_container(
-                temporary_path, extension, bytes(header),
+            detailed_validator = getattr(
+                self.signature_validator, "validate_container_result", None,
             )
-            if container_error:
-                return ExtractionResult(node, "invalid_container", container_error, bytes_written)
+            if callable(detailed_validator):
+                container_result = detailed_validator(temporary_path, extension, bytes(header))
+                if container_result.status != "valid":
+                    status = (
+                        "unsupported_container" if container_result.status == "unsupported"
+                        else "invalid_container"
+                    )
+                    return ExtractionResult(node, status, container_result.reason, bytes_written)
+            else:
+                container_error = self.signature_validator.validate_container(
+                    temporary_path, extension, bytes(header),
+                )
+                if container_error:
+                    return ExtractionResult(
+                        node, "invalid_container", str(container_error), bytes_written,
+                    )
 
             self.output_writer.publish(temporary_path, destination)
             published = True

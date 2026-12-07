@@ -76,6 +76,24 @@ def make_mov():
     return ftyp + moov + box(b"mdat", media)
 
 
+def make_fragmented_mp4_shape():
+    def box(kind, payload):
+        return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+    def fullbox(kind, payload):
+        return box(kind, b"\x00" * 4 + payload)
+
+    ftyp = box(b"ftyp", b"isom\x00\x00\x00\x00isom")
+    trak = box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", b""))))
+    trex = fullbox(b"trex", b"\x00\x00\x00\x01" + b"\x00" * 16)
+    moov = box(b"moov", trak + box(b"mvex", trex))
+    mfhd = fullbox(b"mfhd", b"\x00\x00\x00\x01")
+    tfhd = fullbox(b"tfhd", b"\x00\x00\x00\x01")
+    trun = fullbox(b"trun", b"\x00\x00\x00\x01")
+    moof = box(b"moof", mfhd + box(b"traf", tfhd + trun))
+    return ftyp + moov + moof + box(b"mdat", b"synthetic sample")
+
+
 class ExtractorOfficeFormatTests(unittest.TestCase):
     def make_extractor(self, nodes, contents):
         source = StorageSource("test-source", "raw_image", "test image", 4096, 512, "unused")
@@ -144,6 +162,24 @@ class ExtractorOfficeFormatTests(unittest.TestCase):
                 with open(os.path.join(output_dir, name), "rb") as recovered_file:
                     self.assertEqual(recovered_file.read(), contents[name])
             self.assertFalse(os.path.exists(os.path.join(output_dir, "broken.xlsx")))
+
+    def test_recognized_fragmented_mp4_is_reported_unsupported_not_malformed(self):
+        content = make_fragmented_mp4_shape()
+        node = make_node("fragmented.mp4", content)
+        source = StorageSource("test-source", "raw_image", "test image", 4096, 512)
+        extractor = Extractor(
+            source,
+            {node.node_id: node},
+            content_reader=MemoryContentReader({node.candidate.content_reference.reference_id: content}),
+        )
+        extractor.set_filters(exts=[".mp4"], min_kb=0)
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo_root) as output_directory:
+            self.assertEqual(0, extractor.extract(output_directory, (node,)))
+            self.assertEqual("unsupported_container", extractor.results[0].status)
+            self.assertIn("moof-based", extractor.results[0].reason)
+            self.assertEqual([], os.listdir(output_directory))
 
     def test_short_read_is_reported_and_never_published_as_recovered(self):
         content = b"%PDF-complete"

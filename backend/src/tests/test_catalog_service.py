@@ -200,6 +200,11 @@ class CatalogServiceTests(unittest.TestCase):
         self.assertTrue(node.properties["isOrphaned"])
         self.assertEqual(node.properties["contentValidation"], "format_structure_match")
         self.assertEqual(node.candidate.content_reference.size_bytes, len(candidate))
+        _source, _volume, stored_node = builder.content_reference_store.resolve(
+            node.candidate.content_reference.reference_id,
+        )
+        self.assertIsNone(stored_node.record.resident_data)
+        self.assertEqual(stored_node.record.raw_source_ranges, ((4096, 4096 + len(candidate)),))
         self.assertEqual(snapshot.content_carving_summary["filesFound"], 1)
         self.assertEqual(snapshot.content_carving_summary["bytesScanned"], 4096)
         self.assertEqual(snapshot.content_carving_summary["filesFoundByExtension"], {
@@ -208,6 +213,25 @@ class CatalogServiceTests(unittest.TestCase):
         })
         self.assertEqual(snapshot.content_carving_summary["validationScope"],
             "contiguous_structure_and_signature")
+        retained, retained_data, retained_locations = builder.raw_candidate_state(snapshot)
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained_data, {})
+
+        resumed_snapshot = builder.build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=((4096, 8192),),
+            raw_candidate_references=retained,
+            raw_candidate_data=retained_data,
+            raw_candidate_locations=retained_locations,
+        )
+        self.assertEqual(len(resumed_snapshot.catalog.nodes), 1)
+        snapshot = resumed_snapshot
+        node = next(iter(resumed_snapshot.catalog.nodes.values()))
+        _source, _volume, stored_node = builder.content_reference_store.resolve(
+            node.candidate.content_reference.reference_id,
+        )
 
         class OutputGuard:
             def validate_source(self, *_args):
@@ -216,7 +240,7 @@ class CatalogServiceTests(unittest.TestCase):
         recovery = make_recovery_workflow(
             output_guard=OutputGuard(),
             content_reader_factory=lambda source: NTFSContentReferenceReader(
-                lambda _source: FakeDisk(3), builder.content_reference_store,
+                lambda _source: disk, builder.content_reference_store,
             ),
         )
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -230,6 +254,25 @@ class CatalogServiceTests(unittest.TestCase):
             with open(recovered_path, "rb") as recovered_file:
                 self.assertEqual(recovered_file.read(), candidate)
         self.assertEqual(summary.recovered_count, 1)
+
+        stored_node.record.raw_source_ranges = ((8190, 8190 + len(candidate)),)
+        with tempfile.TemporaryDirectory(dir=repo_root) as output_directory:
+            summary = recovery.extract_selection(
+                snapshot, [node], output_directory, {".jpg"},
+            )
+            self.assertEqual(summary.recovered_count, 0)
+            self.assertEqual(summary.results[0].status, "data_run_out_of_volume")
+            self.assertEqual([], os.listdir(output_directory))
+
+        stored_node.record.raw_source_ranges = ((4096, 4096 + len(candidate)),)
+        disk.data[4096 + 24] ^= 1
+        with tempfile.TemporaryDirectory(dir=repo_root) as output_directory:
+            summary = recovery.extract_selection(
+                snapshot, [node], output_directory, {".jpg"},
+            )
+            self.assertEqual(summary.recovered_count, 0)
+            self.assertEqual(summary.results[0].status, "content_mismatch")
+            self.assertEqual([], [path for path in os.listdir(output_directory)])
 
     def test_catalog_forwards_resume_checkpoint_and_checkpoint_callback(self):
         volume = NTFSVolume(3, 1, 0, 8192, 512, 4096, 1024, 0, 0, ())

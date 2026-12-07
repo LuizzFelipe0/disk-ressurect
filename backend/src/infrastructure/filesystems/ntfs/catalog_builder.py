@@ -58,6 +58,7 @@ class CarvedContentRecord:
     file_size: int = 0
     data_is_complete: bool = True
     data_runs: tuple = ()
+    raw_source_ranges: tuple[tuple[int, int], ...] = ()
     raw_data: bytes = b""
     fragment_source_ranges: tuple[tuple[int, int], ...] = ()
     fragment_eligible_ranges: tuple[tuple[int, int], ...] = ()
@@ -83,6 +84,10 @@ class CarvedContentRecord:
         object.__setattr__(
             self, "fragment_eligible_ranges",
             tuple((int(start), int(end)) for start, end in self.fragment_eligible_ranges),
+        )
+        object.__setattr__(
+            self, "raw_source_ranges",
+            tuple((int(start), int(end)) for start, end in self.raw_source_ranges),
         )
 
 
@@ -145,11 +150,16 @@ class CatalogBuilder:
             _, _, retained_node = self.content_reference_store.resolve(content.reference_id)
             record = getattr(retained_node, "record", None)
             data = getattr(record, "resident_data", None)
-            if (data is None or len(data) != content.size_bytes
-                    or hashlib.sha256(data).hexdigest() != content.sha256):
+            raw_ranges = tuple(getattr(record, "raw_source_ranges", ()) or ())
+            source_backed = raw_ranges == ((offset, offset + content.size_bytes),)
+            if not source_backed and (
+                data is None or len(data) != content.size_bytes
+                or hashlib.sha256(data).hexdigest() != content.sha256
+            ):
                 raise ValueError("Committed carved candidate data is unavailable or changed")
             key = (offset, content.sha256)
-            retained_data[key] = data
+            if data is not None:
+                retained_data[key] = data
             references.append(CarvedCandidateReference(
                 offset=offset,
                 extension=extension.casefold(),
@@ -1572,6 +1582,10 @@ class CarvedCandidateCatalog:
                     else content
                 ),
                 file_size=len(content),
+                raw_source_ranges=(
+                    ((offset, offset + len(content)),)
+                    if candidate.strategy == "contiguous_carving" else ()
+                ),
                 cluster_allocation_status=candidate_allocation_status or "free",
                 catalog_content_validation=(
                     "fragment_structure_hypothesis" if is_reconstructed
