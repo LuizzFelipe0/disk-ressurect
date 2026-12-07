@@ -5,6 +5,10 @@ import json
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
+from application.workflows.catalog_continuation import (
+    charge_page, continuation_stop, initial_budget, range_collection_byte_cap_stalled,
+)
+from application.workflows.catalog_page import PageEvidence, page_cursor
 from modules.catalog.entities import RecoveryCatalogSnapshot
 
 
@@ -87,28 +91,7 @@ class CatalogScanWorkflow:
                     owner_key, range_scope_key,
                 )
                 if operation_budget_usage is None:
-                    operation_budget_usage = {
-                        "scanBaseline": int((previous_progress or {}).get("totalScanBytes", 0)),
-                        "scanThisOperation": 0,
-                        "candidateBaseline": int((previous_progress or {}).get(
-                            "totalCandidateBytesRead", 0,
-                        )),
-                        "candidateThisOperation": 0,
-                        "restoreBaseline": int((previous_progress or {}).get(
-                            "totalCandidateRestoreBytesRead", 0,
-                        )),
-                        "restoreThisOperation": 0,
-                        "jpegSignaturesSeen": 0,
-                        "jpegSignaturesExamined": 0,
-                        "jpegWorkUnits": 0,
-                        "jpegSourceBytes": 0,
-                        "jpegReadOperations": 0,
-                        "jpegElapsedSeconds": 0.0,
-                        "jpegRetainedBytes": 0,
-                        "jpegHypotheses": 0,
-                        "jpegCandidatesAdded": 0,
-                        "jpegStopReason": "pending",
-                    }
+                    operation_budget_usage = initial_budget(previous_progress)
                 start_index = int((previous_progress or {}).get("nextRangeIndex", 0))
                 latest = self._run_page(
                     volume,
@@ -125,68 +108,17 @@ class CatalogScanWorkflow:
                 )
                 passes += 1
                 summary = latest.snapshot.content_carving_summary or {}
-                operation_budget_usage["scanThisOperation"] += max(
-                    0, int(summary.get("bytesScanned", 0)),
-                )
-                operation_budget_usage["candidateThisOperation"] += max(
-                    0, int(summary.get("candidateBytesRead", 0)),
-                )
-                operation_budget_usage["restoreThisOperation"] += max(
-                    0, int(summary.get("candidateRestoreBytesRead", 0)),
-                )
+                charge_page(operation_budget_usage, summary)
                 if cancellation_requested is not None and cancellation_requested():
                     stop_reason = "cancelled"
                     break
-                page = summary.get("rangePage") or {}
                 current_progress = self.session.load_scan_range_progress(
                     owner_key, range_scope_key,
                 )
-                actual_start_index = int(page.get("rangeWindowStartIndex", start_index))
-                if (previous_progress and current_progress
-                        and previous_progress.get("bitmapSha256")
-                        != current_progress.get("bitmapSha256")):
-                    # A changed allocation bitmap invalidates the old cursor;
-                    # compare progress against the page actually rescanned.
-                    actual_start_index = 0
-                next_index = int((current_progress or {}).get("nextRangeIndex", start_index))
-                pending = int((current_progress or {}).get(
-                    "pendingRangeCount", page.get("pendingRangeCount", 0),
-                ))
-                cap_stalled = self._range_collection_byte_cap_stalled(
-                    latest.snapshot,
+                stop_reason = continuation_stop(
+                    latest.snapshot, previous_progress, current_progress, start_index,
                 )
-                png_stop = str((summary.get("pngFragmentReconstruction") or {}).get(
-                    "stopReason", "",
-                ))
-                if png_stop in {
-                    "signature_limit", "combination_limit", "read_limit", "time_limit",
-                    "memory_limit", "cumulative_combination_limit",
-                    "cumulative_time_limit",
-                }:
-                    stop_reason = "resource_limit"
-                    break
-                if png_stop in {"read_error", "search_error", "range_error"}:
-                    stop_reason = "error"
-                    break
-                if (summary.get("stopReason") == "advanced_recovery_pending"
-                        and pending <= 0):
-                    stop_reason = "advanced_recovery_pending"
-                    break
-                page_resource_limited = any(bool(summary.get(key)) for key in (
-                    "scanLimitReached", "candidateLimitReached",
-                    "fileCountLimitReached", "retainedBytesLimitReached",
-                ))
-                if page_resource_limited:
-                    stop_reason = "resource_limit"
-                    break
-                if pending <= 0 and page.get("collectionScopeComplete", True):
-                    stop_reason = "scope_complete"
-                    break
-                if not current_progress:
-                    stop_reason = "cursor_unavailable"
-                    break
-                if cap_stalled or next_index <= actual_start_index:
-                    stop_reason = "non_progress"
+                if stop_reason is not None:
                     break
             else:
                 stop_reason = "pass_limit"
@@ -227,13 +159,8 @@ class CatalogScanWorkflow:
     ) -> CatalogScanOutcome:
         """Audit one bounded evidence page, then publish its catalog generation."""
         validation_summary = None
-        precomputed_orphans = None
-        precomputed_carving_ranges = None
-        carving_ranges_truncated = False
-        precomputed_uncertain_carving_ranges = None
-        uncertain_carving_ranges_truncated = None
+        evidence = PageEvidence()
         carving_source_disk = None
-        carving_source = None
         carving_checkpoint = None
         latest_carving_checkpoint = None
         carving_checkpoint_callback = None
@@ -264,51 +191,13 @@ class CatalogScanWorkflow:
 
         if include_orphaned:
             try:
-                validation_options = {}
-                if force_fresh_validation:
-                    validation_options["force_fresh"] = True
-                validate_source = getattr(volume, "source_id", None)
-                if validate_source:
+                if getattr(volume, "source_id", None):
                     source = self.catalog_builder.source_factory.get_source(volume.source_id)
-                    carving_source = source
-                    range_kwargs = ({
-                        "content_carving_range_start_index": range_start_index,
-                    } if range_start_index else {})
-                    report = self.validation_service.validate_source(
-                        source,
-                        validation_progress_callback,
-                        retain_orphans_for_offset=int(volume.partition_offset),
-                        orphan_scan_volume=volume,
-                        content_carving_range_budget_bytes=self._remaining_scan_budget_bytes(
-                            carving_options, range_progress, operation_budget_usage,
-                        ),
-                        **range_kwargs,
-                    )
-                else:
-                    range_kwargs = ({
-                        "content_carving_range_start_index": range_start_index,
-                    } if range_start_index else {})
-                    report = self.validation_service.validate_disk(
-                        volume.disk_number,
-                        validation_progress_callback,
-                        retain_orphans_for_offset=int(volume.partition_offset),
-                        orphan_scan_volume=volume,
-                        content_carving_range_budget_bytes=self._remaining_scan_budget_bytes(
-                            carving_options, range_progress, operation_budget_usage,
-                        ),
-                        **validation_options,
-                        **range_kwargs,
-                    )
-                check = next((
-                    item for item in report.get("ntfs_checks", ())
-                    if int(item.get("partitionOffset", -1)) == int(volume.partition_offset)
-                ), {})
-                bitmap_sha256 = (check.get("bitmapAllocation") or {}).get("bitmapSha256")
-                carving_range_progress = dict(
-                    check.get("contentCarvingRangeProgress") or {},
+                report, bitmap_sha256, carving_range_progress = self._audit_page(
+                    volume, source, validation_progress_callback, carving_options,
+                    range_progress, operation_budget_usage, start_index=range_start_index or None,
+                    force_fresh=force_fresh_validation,
                 )
-                if bitmap_sha256:
-                    carving_range_progress["bitmapSha256"] = bitmap_sha256
                 expected_bitmap_sha256 = (range_progress or {}).get("bitmapSha256")
                 if (range_start_index and expected_bitmap_sha256
                         and bitmap_sha256 != expected_bitmap_sha256):
@@ -317,61 +206,12 @@ class CatalogScanWorkflow:
                     range_start_index = 0
                     range_progress = None
                     range_progress_invalidated = True
-                    range_kwargs = {"content_carving_range_start_index": 0}
-                    if source is not None:
-                        report = self.validation_service.validate_source(
-                            source,
-                            validation_progress_callback,
-                            retain_orphans_for_offset=int(volume.partition_offset),
-                            orphan_scan_volume=volume,
-                            content_carving_range_budget_bytes=(
-                                self._remaining_scan_budget_bytes(
-                                    carving_options, None, operation_budget_usage,
-                                )
-                            ),
-                            **range_kwargs,
-                        )
-                    else:
-                        report = self.validation_service.validate_disk(
-                            volume.disk_number,
-                            validation_progress_callback,
-                            retain_orphans_for_offset=int(volume.partition_offset),
-                            orphan_scan_volume=volume,
-                            content_carving_range_budget_bytes=(
-                                self._remaining_scan_budget_bytes(
-                                    carving_options, None, operation_budget_usage,
-                                )
-                            ),
-                            **validation_options,
-                            **range_kwargs,
-                        )
-                    check = next((
-                        item for item in report.get("ntfs_checks", ())
-                        if int(item.get("partitionOffset", -1)) == int(volume.partition_offset)
-                    ), {})
-                    bitmap_sha256 = (check.get("bitmapAllocation") or {}).get("bitmapSha256")
-                    carving_range_progress = dict(
-                        check.get("contentCarvingRangeProgress") or {},
+                    report, bitmap_sha256, carving_range_progress = self._audit_page(
+                        volume, source, validation_progress_callback, carving_options,
+                        None, operation_budget_usage, start_index=0, force_fresh=force_fresh_validation,
                     )
-                    if bitmap_sha256:
-                        carving_range_progress["bitmapSha256"] = bitmap_sha256
                 validation_summary = self.validation_service.summary(report)
-                partition_offset = int(volume.partition_offset)
-                precomputed_orphans = report.get("orphan_records_by_partition", {}).get(
-                    partition_offset,
-                )
-                precomputed_carving_ranges = report.get(
-                    "content_carving_ranges_by_partition", {},
-                ).get(partition_offset)
-                carving_ranges_truncated = report.get(
-                    "content_carving_ranges_truncated_by_partition", {},
-                ).get(partition_offset, False)
-                precomputed_uncertain_carving_ranges = report.get(
-                    "uncertain_content_carving_ranges_by_partition", {},
-                ).get(partition_offset)
-                uncertain_carving_ranges_truncated = report.get(
-                    "uncertain_content_carving_ranges_truncated_by_partition", {},
-                ).get(partition_offset)
+                evidence = PageEvidence.from_report(report, volume.partition_offset)
             except Exception as exc:
                 if abort_on_validation_error:
                     raise
@@ -379,7 +219,7 @@ class CatalogScanWorkflow:
 
         source_id = str(getattr(volume, "source_id", "") or "")
         session_cataloging = bool(
-            include_orphaned and precomputed_carving_ranges is not None
+            include_orphaned and evidence.ranges is not None
             and session_source_id and self.session is not None
         )
         checkpoint_scope = (
@@ -412,138 +252,22 @@ class CatalogScanWorkflow:
                     range_start_index = int(
                         (range_progress or {}).get("nextRangeIndex", 0),
                     )
-                if source_id:
-                    if progress_changed_under_lock and not range_progress_invalidated:
-                        # Another raw-image scan published while this command
-                        # waited; re-audit only when the selected page changed.
-                        report = self.validation_service.validate_source(
-                            carving_source,
-                            validation_progress_callback,
-                            retain_orphans_for_offset=int(volume.partition_offset),
-                            orphan_scan_volume=volume,
-                            content_carving_range_budget_bytes=(
-                                self._remaining_scan_budget_bytes(
-                                    carving_options, range_progress, operation_budget_usage,
-                                )
-                            ),
-                            content_carving_range_start_index=range_start_index,
-                        )
-                        check = next((
-                            item for item in report.get("ntfs_checks", ())
-                            if int(item.get("partitionOffset", -1))
-                            == int(volume.partition_offset)
-                        ), {})
-                        bitmap_sha256 = (
-                            (check.get("bitmapAllocation") or {}).get("bitmapSha256")
-                        )
-                        carving_range_progress = dict(
-                            check.get("contentCarvingRangeProgress") or {},
-                        )
-                        if bitmap_sha256:
-                            carving_range_progress["bitmapSha256"] = bitmap_sha256
-                        validation_summary = self.validation_service.summary(report)
-                        partition_offset = int(volume.partition_offset)
-                        precomputed_orphans = report.get(
-                            "orphan_records_by_partition", {},
-                        ).get(partition_offset)
-                        precomputed_carving_ranges = report.get(
-                            "content_carving_ranges_by_partition", {},
-                        ).get(partition_offset)
-                        carving_ranges_truncated = report.get(
-                            "content_carving_ranges_truncated_by_partition", {},
-                        ).get(partition_offset, False)
-                        precomputed_uncertain_carving_ranges = report.get(
-                            "uncertain_content_carving_ranges_by_partition", {},
-                        ).get(partition_offset)
-                        uncertain_carving_ranges_truncated = report.get(
-                            "uncertain_content_carving_ranges_truncated_by_partition", {},
-                        ).get(partition_offset)
-                elif progress_changed_under_lock and not range_progress_invalidated:
-                    # Physical sessions hold the workflow lock across this
-                    # validation and page build. Refresh only when a concurrent
-                    # operation advanced the cursor before the lock was acquired.
-                    report = self.validation_service.validate_disk(
-                        volume.disk_number,
-                        validation_progress_callback,
-                        retain_orphans_for_offset=int(volume.partition_offset),
-                        orphan_scan_volume=volume,
-                        content_carving_range_budget_bytes=(
-                            self._remaining_scan_budget_bytes(
-                                carving_options, range_progress, operation_budget_usage,
-                            )
-                        ),
-                        content_carving_range_start_index=range_start_index,
+                if progress_changed_under_lock and not range_progress_invalidated:
+                    report, bitmap_sha256, carving_range_progress = self._audit_page(
+                        volume, source, validation_progress_callback, carving_options,
+                        range_progress, operation_budget_usage, start_index=range_start_index,
                     )
-                    check = next((
-                        item for item in report.get("ntfs_checks", ())
-                        if int(item.get("partitionOffset", -1))
-                        == int(volume.partition_offset)
-                    ), {})
-                    bitmap_sha256 = (
-                        (check.get("bitmapAllocation") or {}).get("bitmapSha256")
-                    )
-                    carving_range_progress = dict(
-                        check.get("contentCarvingRangeProgress") or {},
-                    )
-                    if bitmap_sha256:
-                        carving_range_progress["bitmapSha256"] = bitmap_sha256
-                    if (range_start_index and range_progress
+                    if (not source_id and range_start_index and range_progress
                             and bitmap_sha256 != range_progress.get("bitmapSha256")):
                         range_progress = None
                         range_start_index = 0
                         range_progress_invalidated = True
-                        range_kwargs = {
-                            "content_carving_range_budget_bytes": (
-                                self._remaining_scan_budget_bytes(
-                                    carving_options, None, operation_budget_usage,
-                                )
-                            ),
-                            "content_carving_range_start_index": 0,
-                        }
-                        if source is not None:
-                            report = self.validation_service.validate_source(
-                                source, validation_progress_callback,
-                                retain_orphans_for_offset=int(volume.partition_offset),
-                                orphan_scan_volume=volume,
-                                **range_kwargs,
-                            )
-                        else:
-                            report = self.validation_service.validate_disk(
-                                volume.disk_number, validation_progress_callback,
-                                retain_orphans_for_offset=int(volume.partition_offset),
-                                orphan_scan_volume=volume,
-                                **range_kwargs,
-                            )
-                        check = next((
-                            item for item in report.get("ntfs_checks", ())
-                            if int(item.get("partitionOffset", -1))
-                            == int(volume.partition_offset)
-                        ), {})
-                        bitmap_sha256 = (
-                            (check.get("bitmapAllocation") or {}).get("bitmapSha256")
+                        report, bitmap_sha256, carving_range_progress = self._audit_page(
+                            volume, source, validation_progress_callback, carving_options,
+                            None, operation_budget_usage, start_index=0,
                         )
-                        carving_range_progress = dict(
-                            check.get("contentCarvingRangeProgress") or {},
-                        )
-                        if bitmap_sha256:
-                            carving_range_progress["bitmapSha256"] = bitmap_sha256
                     validation_summary = self.validation_service.summary(report)
-                    partition_offset = int(volume.partition_offset)
-                    precomputed_orphans = report.get(
-                        "orphan_records_by_partition", {},
-                    ).get(partition_offset)
-                    precomputed_carving_ranges = report.get(
-                        "content_carving_ranges_by_partition", {},
-                    ).get(partition_offset)
-                    carving_ranges_truncated = report.get(
-                        "content_carving_ranges_truncated_by_partition", {},
-                    ).get(partition_offset, False)
-                    precomputed_uncertain_carving_ranges = report.get(
-                        "uncertain_content_carving_ranges_by_partition", {},
-                    ).get(partition_offset)
-                    uncertain_carving_ranges_truncated = report.get(
-                        "uncertain_content_carving_ranges_truncated_by_partition", {},
-                    ).get(partition_offset)
+                    evidence = PageEvidence.from_report(report, volume.partition_offset)
                 page_carving_options = self._remaining_candidate_budget_options(
                     carving_options, range_progress, operation_budget_usage,
                 )
@@ -554,8 +278,8 @@ class CatalogScanWorkflow:
                 carving_profile = self.catalog_builder.carving_checkpoint_profile()
                 checkpoint_owner = self._raw_checkpoint_owner(volume)
                 checkpoint_identity = self._scan_checkpoint_identity(
-                session_source, volume, precomputed_carving_ranges,
-                    carving_ranges_truncated, carving_options, carving_profile,
+                    session_source, volume, evidence.ranges,
+                    evidence.truncated, carving_options, carving_profile,
                     bitmap_sha256=bitmap_sha256,
                 )
                 raw_catalog_snapshot = self.session.get_scan_catalog(
@@ -566,165 +290,26 @@ class CatalogScanWorkflow:
                         "stopReason",
                     )
                     if (stop_reason in {"scope_complete", "session_limit", "resource_limit"}
-                            or self._range_collection_byte_cap_stalled(raw_catalog_snapshot)):
-                        png_strategies_enabled = bool(
-                            getattr(carving_options, "enable_png_fragment_reconstruction", False)
+                            or range_collection_byte_cap_stalled(raw_catalog_snapshot)):
+                        raw_catalog_snapshot = self._current_cached_snapshot(
+                            raw_catalog_snapshot, source=source or session_source,
+                            volume=volume, ranges=evidence.ranges, carving_options=carving_options,
+                            checkpoint_owner=checkpoint_owner, checkpoint_identity=checkpoint_identity,
                         )
-                        jpeg_strategy_enabled = bool(getattr(
-                            carving_options, "enable_jpeg_fragment_reconstruction", False,
-                        ))
-                        has_png_progress = (
-                            png_strategies_enabled
-                            and raw_catalog_snapshot.png_recovery_progress is not None
-                        )
-                        if has_png_progress or jpeg_strategy_enabled:
-                            still_current = True
-                            fragment_validation_bytes = 0
-                            jpeg_validation_bytes = 0
-                            if has_png_progress:
-                                still_current, fragment_validation_bytes = (
-                                    self.catalog_builder.raw_png_recovery_results_are_current(
-                                        carving_source or session_source,
-                                        raw_catalog_snapshot,
-                                        precomputed_carving_ranges,
-                                        volume_start=int(volume.partition_offset),
-                                        volume_end=(int(volume.partition_offset)
-                                                    + int(volume.partition_size)),
-                                    )
-                                )
-                            if still_current and jpeg_strategy_enabled:
-                                still_current, jpeg_validation_bytes = (
-                                    self.catalog_builder.raw_jpeg_recovery_results_are_current(
-                                        carving_source or session_source,
-                                        raw_catalog_snapshot,
-                                        precomputed_carving_ranges,
-                                        volume_start=int(volume.partition_offset),
-                                        volume_end=(int(volume.partition_offset)
-                                                    + int(volume.partition_size)),
-                                    )
-                                )
-                            if still_current:
-                                if fragment_validation_bytes and has_png_progress:
-                                    previous_progress = raw_catalog_snapshot.png_recovery_progress
-                                    updated_progress = replace(
-                                        previous_progress,
-                                        reconstruction_bytes_read=(
-                                            previous_progress.reconstruction_bytes_read
-                                            + fragment_validation_bytes
-                                        ),
-                                    )
-                                    updated_summary = dict(
-                                        raw_catalog_snapshot.content_carving_summary or {},
-                                    )
-                                    if fragment_validation_bytes:
-                                        fragment_summary = dict(
-                                            updated_summary.get("pngFragmentReconstruction") or {},
-                                        )
-                                        fragment_summary["bytesRead"] = (
-                                            updated_progress.reconstruction_bytes_read
-                                        )
-                                        updated_summary["pngFragmentReconstruction"] = fragment_summary
-                                    validated_snapshot = replace(
-                                        raw_catalog_snapshot,
-                                        png_recovery_progress=updated_progress,
-                                        content_carving_summary=updated_summary,
-                                    )
-                                    self.session.update_raw_catalog_snapshot(
-                                        checkpoint_owner,
-                                        checkpoint_identity,
-                                        raw_catalog_snapshot,
-                                        validated_snapshot,
-                                    )
-                                    raw_catalog_snapshot = validated_snapshot
-                                if jpeg_validation_bytes:
-                                    updated_summary = dict(
-                                        raw_catalog_snapshot.content_carving_summary or {},
-                                    )
-                                    jpeg_summary = dict(
-                                        updated_summary.get("jpegFragmentReconstruction") or {},
-                                    )
-                                    jpeg_summary["bytesRead"] = (
-                                        int(jpeg_summary.get("bytesRead", 0))
-                                        + jpeg_validation_bytes
-                                    )
-                                    jpeg_summary["bytesRevalidated"] = jpeg_validation_bytes
-                                    jpeg_summary["revalidationIncludedInSearchBudget"] = False
-                                    updated_summary["jpegFragmentReconstruction"] = jpeg_summary
-                                    validated_snapshot = replace(
-                                        raw_catalog_snapshot,
-                                        content_carving_summary=updated_summary,
-                                    )
-                                    self.session.update_raw_catalog_snapshot(
-                                        checkpoint_owner,
-                                        checkpoint_identity,
-                                        raw_catalog_snapshot,
-                                        validated_snapshot,
-                                    )
-                                    raw_catalog_snapshot = validated_snapshot
-                                return CatalogScanOutcome(raw_catalog_snapshot, validation_summary)
-                            # Same source identity and size do not prove the bytes
-                            # remain unchanged; rebuild without reusing stale results.
-                            raw_catalog_snapshot = None
-                            cached_generation_invalidated = True
-                            stale_range_progress = range_progress
-                            range_progress = None
-                            range_start_index = 0
-                            range_progress_invalidated = True
-                            if int((stale_range_progress or {}).get("nextRangeIndex", 0)) > 0:
-                                refresh_kwargs = {
-                                    "retain_orphans_for_offset": int(volume.partition_offset),
-                                    "orphan_scan_volume": volume,
-                                    "content_carving_range_budget_bytes": (
-                                        self._remaining_scan_budget_bytes(
-                                            carving_options, None, operation_budget_usage,
-                                        )
-                                    ),
-                                    "content_carving_range_start_index": 0,
-                                }
-                                if source is not None:
-                                    report = self.validation_service.validate_source(
-                                        source,
-                                        validation_progress_callback,
-                                        **refresh_kwargs,
-                                    )
-                                else:
-                                    report = self.validation_service.validate_disk(
-                                        volume.disk_number,
-                                        validation_progress_callback,
-                                        **refresh_kwargs,
-                                    )
-                                check = next((
-                                    item for item in report.get("ntfs_checks", ())
-                                    if int(item.get("partitionOffset", -1))
-                                    == int(volume.partition_offset)
-                                ), {})
-                                bitmap_sha256 = (
-                                    (check.get("bitmapAllocation") or {}).get("bitmapSha256")
-                                )
-                                carving_range_progress = dict(
-                                    check.get("contentCarvingRangeProgress") or {},
-                                )
-                                if bitmap_sha256:
-                                    carving_range_progress["bitmapSha256"] = bitmap_sha256
-                                validation_summary = self.validation_service.summary(report)
-                                partition_offset = int(volume.partition_offset)
-                                precomputed_orphans = report.get(
-                                    "orphan_records_by_partition", {},
-                                ).get(partition_offset)
-                                precomputed_carving_ranges = report.get(
-                                    "content_carving_ranges_by_partition", {},
-                                ).get(partition_offset)
-                                carving_ranges_truncated = report.get(
-                                    "content_carving_ranges_truncated_by_partition", {},
-                                ).get(partition_offset, False)
-                                precomputed_uncertain_carving_ranges = report.get(
-                                    "uncertain_content_carving_ranges_by_partition", {},
-                                ).get(partition_offset)
-                                uncertain_carving_ranges_truncated = report.get(
-                                    "uncertain_content_carving_ranges_truncated_by_partition", {},
-                                ).get(partition_offset)
-                        else:
+                        if raw_catalog_snapshot is not None:
                             return CatalogScanOutcome(raw_catalog_snapshot, validation_summary)
+                        cached_generation_invalidated = True
+                        stale_range_progress = range_progress
+                        range_progress = None
+                        range_start_index = 0
+                        range_progress_invalidated = True
+                        if int((stale_range_progress or {}).get("nextRangeIndex", 0)) > 0:
+                            report, bitmap_sha256, carving_range_progress = self._audit_page(
+                                volume, source, validation_progress_callback, carving_options,
+                                None, operation_budget_usage, start_index=0,
+                            )
+                            validation_summary = self.validation_service.summary(report)
+                            evidence = PageEvidence.from_report(report, volume.partition_offset)
                     if raw_catalog_snapshot is not None:
                         png_recovery_progress = raw_catalog_snapshot.png_recovery_progress
                         raw_candidate_references, raw_candidate_data, raw_candidate_locations = (
@@ -741,7 +326,7 @@ class CatalogScanWorkflow:
                     and raw_catalog_snapshot is None
                     and range_progress is None
                     and range_start_index == 0
-                    and not carving_ranges_truncated
+                    and not evidence.truncated
                     and not carving_range_progress.get("truncated", False)
                     and int(carving_range_progress.get("pendingRangeCount", 0)) == 0
                 )
@@ -773,7 +358,7 @@ class CatalogScanWorkflow:
                     latest_carving_checkpoint = checkpoint
 
                 carving_checkpoint_callback = retain_session_checkpoint
-            elif (include_orphaned and precomputed_carving_ranges is not None
+            elif (include_orphaned and evidence.ranges is not None
                     and not source_id):
                 carving_source_disk = self.disk_service.get_disk(volume.disk_number)
                 carving_checkpoint = self.deep_scan_service.load_carving_checkpoint(
@@ -805,14 +390,14 @@ class CatalogScanWorkflow:
                 if include_orphaned:
                     build_options = {
                         "include_orphaned": True,
-                        "precomputed_orphans": precomputed_orphans,
-                        "precomputed_carving_ranges": precomputed_carving_ranges,
-                        "carving_ranges_truncated": carving_ranges_truncated,
+                        "precomputed_orphans": evidence.orphans,
+                        "precomputed_carving_ranges": evidence.ranges,
+                        "carving_ranges_truncated": evidence.truncated,
                         "precomputed_uncertain_carving_ranges": (
-                            precomputed_uncertain_carving_ranges
+                            evidence.uncertain_ranges
                         ),
                         "uncertain_carving_ranges_truncated": (
-                            uncertain_carving_ranges_truncated
+                            evidence.uncertain_truncated
                         ),
                         "carving_options": page_carving_options,
                         "carving_checkpoint": carving_checkpoint,
@@ -898,6 +483,85 @@ class CatalogScanWorkflow:
                 )
             return CatalogScanOutcome(snapshot, validation_summary)
 
+    def _audit_page(
+        self, volume, source, progress_callback, carving_options, range_progress,
+        operation_budget_usage, *, start_index, force_fresh=False,
+    ):
+        options = {
+            "retain_orphans_for_offset": int(volume.partition_offset),
+            "orphan_scan_volume": volume,
+            "content_carving_range_budget_bytes": self._remaining_scan_budget_bytes(
+                carving_options, range_progress, operation_budget_usage,
+            ),
+        }
+        # Initial validation may omit the cursor. A restart explicitly requests page zero.
+        if start_index is not None:
+            options["content_carving_range_start_index"] = start_index
+        if getattr(volume, "source_id", None):
+            report = self.validation_service.validate_source(source, progress_callback, **options)
+        else:
+            if force_fresh:
+                options["force_fresh"] = True
+            report = self.validation_service.validate_disk(volume.disk_number, progress_callback, **options)
+        bitmap, progress = page_cursor(report, volume.partition_offset)
+        return report, bitmap, progress
+
+    def _current_cached_snapshot(
+        self, snapshot, *, source, volume, ranges, carving_options,
+        checkpoint_owner, checkpoint_identity,
+    ):
+        """Validate both strategies before publishing any revalidation accounting."""
+        check_png = (
+            getattr(carving_options, "enable_png_fragment_reconstruction", False)
+            and snapshot.png_recovery_progress is not None
+        )
+        check_jpeg = getattr(carving_options, "enable_jpeg_fragment_reconstruction", False)
+        if not check_png and not check_jpeg:
+            return snapshot
+        start = int(volume.partition_offset)
+        end = start + int(volume.partition_size)
+        png_bytes = jpeg_bytes = 0
+        if check_png:
+            current, png_bytes = self.catalog_builder.raw_png_recovery_results_are_current(
+                source, snapshot, ranges, volume_start=start, volume_end=end,
+            )
+            if not current:
+                return None
+        if check_jpeg:
+            current, jpeg_bytes = self.catalog_builder.raw_jpeg_recovery_results_are_current(
+                source, snapshot, ranges, volume_start=start, volume_end=end,
+            )
+            if not current:
+                return None
+
+        if png_bytes:
+            previous = snapshot.png_recovery_progress
+            progress = replace(
+                previous, reconstruction_bytes_read=previous.reconstruction_bytes_read + png_bytes,
+            )
+            summary = dict(snapshot.content_carving_summary or {})
+            png = dict(summary.get("pngFragmentReconstruction") or {})
+            png["bytesRead"] = progress.reconstruction_bytes_read
+            summary["pngFragmentReconstruction"] = png
+            updated = replace(snapshot, png_recovery_progress=progress, content_carving_summary=summary)
+            self.session.update_raw_catalog_snapshot(
+                checkpoint_owner, checkpoint_identity, snapshot, updated,
+            )
+            snapshot = updated
+        if jpeg_bytes:
+            summary = dict(snapshot.content_carving_summary or {})
+            jpeg = dict(summary.get("jpegFragmentReconstruction") or {})
+            jpeg["bytesRead"] = int(jpeg.get("bytesRead", 0)) + jpeg_bytes
+            jpeg["bytesRevalidated"] = jpeg_bytes
+            jpeg["revalidationIncludedInSearchBudget"] = False
+            summary["jpegFragmentReconstruction"] = jpeg
+            updated = replace(snapshot, content_carving_summary=summary)
+            self.session.update_raw_catalog_snapshot(
+                checkpoint_owner, checkpoint_identity, snapshot, updated,
+            )
+            snapshot = updated
+        return snapshot
+
     def _scan_checkpoint_identity(self, source, volume, ranges, ranges_truncated,
                                   carving_options, carving_profile, *, bitmap_sha256=None):
         candidate_read_mib = int(getattr(
@@ -963,17 +627,6 @@ class CatalogScanWorkflow:
             "eligibleRanges": sorted((int(start), int(end)) for start, end in ranges),
             "rangesTruncated": bool(ranges_truncated),
         }
-
-    @staticmethod
-    def _range_collection_byte_cap_stalled(snapshot):
-        """Stop replaying a truncated run when the collector has no inner cursor."""
-        summary = getattr(snapshot, "content_carving_summary", None) or {}
-        page = summary.get("rangePage") or {}
-        return (
-            summary.get("stopReason") == "range_collection_truncated"
-            and bool(page.get("byteLimitReached"))
-            and int(page.get("pendingRangeCount", 0)) > 0
-        )
 
     @staticmethod
     def _remaining_scan_budget_bytes(carving_options, range_progress,

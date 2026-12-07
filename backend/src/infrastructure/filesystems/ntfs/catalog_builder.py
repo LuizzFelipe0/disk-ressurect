@@ -2,15 +2,17 @@ import os
 import copy
 import hashlib
 import json
-import sys
-import time
 import uuid
 from dataclasses import dataclass, replace
 
+from infrastructure.filesystems.ntfs.catalog_png import (
+    finish_png_window,
+    reconstruct_png_payload_fragments,
+    reconstruct_png_window,
+)
 from infrastructure.disk.factory import disk_reader_factory
 from modules.catalog.entities import (
     PngRecoveryProgress,
-    PngSignatureOutcome,
     RecoveryCatalog,
     RecoveryCatalogSnapshot,
 )
@@ -81,27 +83,6 @@ class CarvedContentRecord:
             self, "fragment_eligible_ranges",
             tuple((int(start), int(end)) for start, end in self.fragment_eligible_ranges),
         )
-
-
-class _JPEGSourceAdapter:
-    """Expose a bounded disk reader through the JPEG validators' source contract."""
-
-    def __init__(self, disk, source_identity, identity_validator):
-        self.disk = disk
-        self.size = int(getattr(disk, "size", getattr(disk, "size_bytes", 0)))
-        self.source_identity = str(source_identity)
-        self.identity_validator = identity_validator
-
-    @property
-    def identity(self):
-        try:
-            return (self.source_identity if self.identity_validator(self.source_identity)
-                    else "")
-        except Exception:
-            return ""
-
-    def read_at(self, offset, size):
-        return self.disk.read_at(offset, size)
 
 
 class CatalogBuilder:
@@ -624,10 +605,6 @@ class CatalogBuilder:
         if reconstruction_source_changed:
             checkpoint = None
             png_recovery_progress = None
-        if reconstruction_enabled:
-            from infrastructure.carving.png_idat_fragment_reconstructor import (
-                PNGIDATFragmentReconstructor,
-            )
         if jpeg_reconstruction_enabled and isinstance(jpeg_operation_budget_usage, dict):
             if "jpegSignatureHistoryComplete" not in jpeg_operation_budget_usage:
                 starts_at_first_byte = (
@@ -755,180 +732,19 @@ class CatalogBuilder:
         reconstruction_summary = None
         payload_reconstruction_summary = None
         if reconstruction_enabled:
-            reconstruction_index = png_recovery_progress.reconstruction_next_index
-            reconstruction_batch = tuple(signature_offsets[
-                reconstruction_index:
-                reconstruction_index + PNGIDATFragmentReconstructor.MAX_SIGNATURES
-            ])
-            signatures = tuple(
-                offset for offset in reconstruction_batch
-                if not any(item.offset == offset and item.extension == ".png" for item in carving.files)
+            updated_png_recovery_progress, reconstruction_summary = reconstruct_png_window(
+                disk, candidate_catalog, carving, ranges, ranges_truncated=ranges_truncated,
+                volume_start=volume_start, volume_end=volume_end, cluster_size=cluster_size,
+                progress=updated_png_recovery_progress,
+                retained_png_fragment_candidates=retained_png_fragment_candidates,
             )
-            reconstructor = PNGIDATFragmentReconstructor(
-                disk, volume_start=volume_start, volume_end=volume_end,
-                cluster_size=cluster_size,
-            )
-            if signatures:
-                reconstruction = reconstructor.reconstruct(
-                    signatures,
-                    ranges,
-                    prior_combinations=png_recovery_progress.reconstruction_combinations,
-                    prior_bytes_read=png_recovery_progress.reconstruction_bytes_read,
-                    prior_elapsed_seconds=(
-                        png_recovery_progress.reconstruction_elapsed_seconds
-                    ),
-                    prior_retained_bytes=(
-                        png_recovery_progress.reconstruction_retained_bytes
-                    ),
-                )
-            else:
-                from infrastructure.carving.png_idat_fragment_reconstructor import (
-                    PNGReconstructionResult,
-                )
-                reconstruction = PNGReconstructionResult((), 0, 0, 0, 0, 0.0, 0, "search_exhausted")
-            candidate_catalog.add(
-                reconstruction.candidates,
-                ("Lost_Files_DeepScan", "PNGFragmentHypotheses"),
-                allocation_status="free",
-            )
-            if reconstruction.stop_reason == "search_exhausted":
-                reconstruction_outcomes = tuple(
-                    PngSignatureOutcome(
-                        offset,
-                        "ambiguous" if sum(
-                            (item.evidence or {}).get("signatureOffset") == offset
-                            for item in reconstruction.candidates
-                        ) > 1 else "hypothesis" if any(
-                            (item.evidence or {}).get("signatureOffset") == offset
-                            for item in reconstruction.candidates
-                        ) else "completed",
-                        "search_exhausted",
-                    )
-                    for offset in reconstruction_batch
-                )
-                next_reconstruction_index = reconstruction_index + len(reconstruction_batch)
-                reconstruction_stop_reason = "pending"
-            else:
-                reconstruction_outcomes = tuple(
-                    PngSignatureOutcome(offset, "resource_limited", reconstruction.stop_reason)
-                    for offset in reconstruction_batch
-                )
-                next_reconstruction_index = reconstruction_index
-                reconstruction_stop_reason = reconstruction.stop_reason
-            updated_png_recovery_progress = replace(
-                updated_png_recovery_progress,
-                reconstruction_next_index=next_reconstruction_index,
-                reconstruction_outcomes=(
-                    updated_png_recovery_progress.reconstruction_outcomes
-                    + reconstruction_outcomes
-                ),
-                reconstruction_bytes_read=(
-                    updated_png_recovery_progress.reconstruction_bytes_read
-                    + reconstruction.bytes_read
-                ),
-                reconstruction_combinations=(
-                    updated_png_recovery_progress.reconstruction_combinations
-                    + reconstruction.combinations
-                ),
-                reconstruction_elapsed_seconds=(
-                    updated_png_recovery_progress.reconstruction_elapsed_seconds
-                    + reconstruction.elapsed_seconds
-                ),
-                reconstruction_retained_bytes=(
-                    updated_png_recovery_progress.reconstruction_retained_bytes
-                    + sum(len(item.data) for item in reconstruction.candidates)
-                ),
-                reconstruction_signatures_considered=(
-                    updated_png_recovery_progress.reconstruction_signatures_considered
-                    + (len(reconstruction_batch)
-                       if reconstruction.stop_reason == "search_exhausted" else 0)
-                ),
-                reconstruction_stop_reason=(
-                    reconstruction_stop_reason
-                    if reconstruction_stop_reason in {
-                        "combination_limit", "cumulative_combination_limit",
-                        "read_limit", "cumulative_read_limit", "time_limit",
-                        "cumulative_time_limit", "memory_limit", "cumulative_memory_limit",
-                    } else "pending"
-                ),
-            )
-            reconstruction_summary = {
-                "enabled": True,
-                "strategy": "aligned_complete_idat_chunks",
-                "signaturesSeen": updated_png_recovery_progress.discovered_signatures,
-                "signaturesExamined": updated_png_recovery_progress.reconstruction_signatures_considered,
-                "signatureDiscoveryComplete": (
-                    not carving.scan_limit_reached
-                    and not carving.png_signature_set_truncated
-                    and not ranges_truncated
-                    and (carving.checkpoint is None
-                         or carving.checkpoint.range_index >= len(ranges))
-                ),
-                "discoveryBytesRead": updated_png_recovery_progress.discovery_bytes_read,
-                "candidatesFound": (
-                    len(retained_png_fragment_candidates) + len(reconstruction.candidates)
-                ),
-                "structuralHypotheses": (
-                    len(retained_png_fragment_candidates) + len(reconstruction.candidates)
-                ),
-                "signaturesRejected": (
-                    sum(item.status == "completed"
-                        for item in updated_png_recovery_progress.reconstruction_outcomes)
-                ),
-                "combinationsEvaluated": updated_png_recovery_progress.reconstruction_combinations,
-                "bytesRead": updated_png_recovery_progress.reconstruction_bytes_read,
-                "elapsedSeconds": updated_png_recovery_progress.reconstruction_elapsed_seconds,
-                "retainedBytesEstimate": reconstruction.retained_bytes_estimate,
-                "retainedMemoryDefinition": (
-                    "Estimated search frontier, compressed payloads, hypotheses and "
-                    "metadata plus an 8 MiB transient validation buffer allowance; not RSS"
-                ),
-                "stopReason": (
-                    "resource_limited_search"
-                    if updated_png_recovery_progress.reconstruction_stop_reason != "pending"
-                    else "search_exhausted"
-                    if updated_png_recovery_progress.reconstruction_next_index
-                    >= len(signature_offsets)
-                    and not carving.png_signature_set_truncated
-                    and not carving.scan_limit_reached
-                    and not ranges_truncated
-                    else "signature_limit"
-                    if updated_png_recovery_progress.reconstruction_next_index
-                    < len(signature_offsets)
-                    else "signature_page_pending"
-                ),
-                "nextSignatureIndex": updated_png_recovery_progress.reconstruction_next_index,
-                "searchScope": (
-                    "Up to four observed PNG signatures; complete IDAT chunks at cluster-aligned "
-                    "starts within the trusted free ranges; up to four IDAT chunks plus IEND"
-                ),
-                "integrity": "unknown_without_independent_original_hash",
-                "limits": {
-                    "combinationsPerPass": PNGIDATFragmentReconstructor.PAIRS_PER_PASS,
-                    "passes": PNGIDATFragmentReconstructor.MAX_PASSES,
-                    "combinations": PNGIDATFragmentReconstructor.PAIRS_PER_PASS
-                    * PNGIDATFragmentReconstructor.MAX_PASSES,
-                    "bytesReadPerPass": PNGIDATFragmentReconstructor.READS_PER_PASS,
-                    "bytesRead": PNGIDATFragmentReconstructor.READS_PER_PASS
-                    * PNGIDATFragmentReconstructor.MAX_PASSES,
-                    "candidateBytes": PNGIDATFragmentReconstructor.MAX_CANDIDATE_BYTES,
-                    "secondsPerPass": PNGIDATFragmentReconstructor.SECONDS_PER_PASS,
-                    "seconds": PNGIDATFragmentReconstructor.SECONDS_PER_PASS
-                    * PNGIDATFragmentReconstructor.MAX_PASSES,
-                    "retainedBytes": PNGIDATFragmentReconstructor.RETAINED_BYTES,
-                },
-            }
-            status_counts = {}
-            for candidate in (*retained_png_fragment_candidates, *reconstruction.candidates):
-                status = (candidate.evidence or {}).get("hypothesisStatus", "unknown")
-                status_counts[status] = status_counts.get(status, 0) + 1
-            reconstruction_summary["hypothesesByStatus"] = status_counts
-            payload_reconstruction_summary = self._reconstruct_png_payload_fragments(
+            payload_reconstruction_summary = reconstruct_png_payload_fragments(
                 disk, candidate_catalog, signature_offsets, ranges,
                 volume_start=volume_start, volume_end=volume_end,
                 cluster_size=cluster_size, source=source, volume=volume,
                 source_id=source_id,
                 cancelled=cancellation_requested,
+                source_resolver=self.source_resolver,
                 ranges_complete=(
                     not carving.scan_limit_reached
                     and not carving.png_signature_set_truncated
@@ -939,7 +755,10 @@ class CatalogBuilder:
             )
         jpeg_reconstruction_summary = None
         if jpeg_reconstruction_enabled:
-            jpeg_reconstruction_summary = self._reconstruct_jpeg_candidates(
+            from infrastructure.filesystems.ntfs.catalog_jpeg import (
+                JpegCatalogLimits, reconstruct_jpeg_candidates,
+            )
+            jpeg_reconstruction_summary = reconstruct_jpeg_candidates(
                 disk,
                 candidate_catalog,
                 carving,
@@ -951,31 +770,19 @@ class CatalogBuilder:
                 source=source,
                 volume=volume,
                 source_id=source_id,
+                source_resolver=self.source_resolver,
+                catalog_limits=JpegCatalogLimits(
+                    signatures=self.JPEG_ADVANCED_MAX_SIGNATURES,
+                    work_units=self.JPEG_ADVANCED_MAX_WORK_UNITS,
+                    source_bytes=self.JPEG_ADVANCED_MAX_SOURCE_BYTES,
+                    read_operations=self.JPEG_ADVANCED_MAX_READ_OPERATIONS,
+                    candidate_bytes=self.JPEG_ADVANCED_MAX_CANDIDATE_BYTES,
+                    seconds=self.JPEG_ADVANCED_MAX_SECONDS,
+                    retained_bytes=self.JPEG_ADVANCED_MAX_RETAINED_BYTES,
+                ),
                 operation_budget=jpeg_operation_budget_usage,
                 cancelled=cancellation_requested,
-                scope_pending=(
-                    int((range_page_progress or {}).get("pendingRangeCount", 0)) > 0
-                    and not carving.scan_limit_reached
-                    and not carving.candidate_limit_reached
-                    and not carving.file_count_limit_reached
-                    and not carving.retained_bytes_limit_reached
-                    and not ranges_truncated
-                ),
-                scope_complete=(
-                    not carving.scan_limit_reached
-                    and not carving.candidate_limit_reached
-                    and not carving.file_count_limit_reached
-                    and not carving.retained_bytes_limit_reached
-                    and not carving.jpeg_signature_set_truncated
-                    and not ranges_truncated
-                    and not (range_page_progress or {}).get("truncated", False)
-                    and int((range_page_progress or {}).get("pendingRangeCount", 0)) == 0
-                    and bool((range_page_progress or {}).get(
-                        "collectionScopeComplete", True,
-                    ))
-                    and (carving.checkpoint is None
-                         or carving.checkpoint.range_index >= len(ranges))
-                ),
+                range_page_progress=range_page_progress,
             )
         budget_gib = options.scan_budget_gib if options is not None else 1
         retained_budget_mib = (
@@ -1072,8 +879,6 @@ class CatalogBuilder:
         }
         if reconstruction_summary is not None:
             trusted_summary["pngFragmentReconstruction"] = reconstruction_summary
-            if carving.png_signature_set_truncated:
-                trusted_summary["pngFragmentReconstruction"]["signatureSetTruncated"] = True
         if payload_reconstruction_summary is not None:
             trusted_summary["pngPayloadFragmentReconstruction"] = payload_reconstruction_summary
         if jpeg_reconstruction_summary is not None:
@@ -1086,75 +891,11 @@ class CatalogBuilder:
             and (carving.checkpoint is None
                  or carving.checkpoint.range_index >= len(ranges))
         )
-        png_progress_active = updated_png_recovery_progress is not None
-        reconstruction_page_complete = (
-            not png_progress_active
-            or
-            not reconstruction_enabled
-            or updated_png_recovery_progress.reconstruction_next_index
-            >= len(signature_offsets)
-            or updated_png_recovery_progress.reconstruction_stop_reason != "pending"
+        updated_png_recovery_progress = finish_png_window(
+            carving, updated_png_recovery_progress, trusted_summary,
+            raw_scan_complete=raw_scan_complete, session_scoped=session_scoped_continuation,
+            checkpoint_callback=checkpoint_callback,
         )
-        page_complete = reconstruction_page_complete
-        terminal_resource_limit = png_progress_active and (
-            updated_png_recovery_progress.reconstruction_stop_reason in {
-                "combination_limit", "cumulative_combination_limit", "read_limit",
-                "cumulative_read_limit", "time_limit", "cumulative_time_limit",
-                "memory_limit", "cumulative_memory_limit",
-            }
-        )
-        if (session_scoped_continuation and page_complete and not terminal_resource_limit
-                and signature_offsets and carving.checkpoint is not None):
-            if raw_scan_complete:
-                updated_checkpoint = None
-            else:
-                updated_checkpoint = replace(
-                    carving.checkpoint,
-                    png_signature_offsets=(),
-                    png_signature_set_truncated=False,
-                )
-                updated_png_recovery_progress = replace(
-                    updated_png_recovery_progress,
-                    signature_window_identity=hashlib.sha256(b"[]").hexdigest(),
-                    window_signature_count=0,
-                    completed_windows=updated_png_recovery_progress.completed_windows + 1,
-                    reconstruction_next_index=0,
-                    reconstruction_outcomes=(),
-                    reconstruction_stop_reason="pending",
-                )
-            carving = replace(
-                carving,
-                checkpoint=updated_checkpoint,
-                png_signature_offsets=(
-                    () if updated_checkpoint is not None
-                    and not updated_checkpoint.png_signature_offsets
-                    else carving.png_signature_offsets
-                ),
-                png_signature_set_truncated=(
-                    updated_checkpoint.png_signature_set_truncated
-                    if updated_checkpoint is not None else False
-                ),
-            )
-            if checkpoint_callback is not None:
-                checkpoint_callback(updated_checkpoint)
-            trusted_summary["resumeAvailable"] = updated_checkpoint is not None
-        png_work_pending = png_progress_active and (
-            reconstruction_enabled
-            and updated_png_recovery_progress.reconstruction_next_index
-            < updated_png_recovery_progress.window_signature_count
-            or not raw_scan_complete
-        )
-        if terminal_resource_limit:
-            trusted_summary["stopReason"] = "resource_limit"
-        elif session_scoped_continuation and png_work_pending:
-            trusted_summary["stopReason"] = "advanced_recovery_pending"
-        if reconstruction_summary is not None:
-            trusted_summary["pngFragmentReconstruction"]["signatureDiscoveryComplete"] = (
-                raw_scan_complete
-            )
-            trusted_summary["pngFragmentReconstruction"]["signatureSetTruncated"] = (
-                carving.png_signature_set_truncated
-            )
         low_confidence_summary = None
         if uncertain_ranges is not None:
             low_confidence_summary = self._scan_low_confidence_ranges(
@@ -1168,128 +909,6 @@ class CatalogBuilder:
                 trusted_summary["stopReason"] = "session_limit"
                 trusted_summary["sessionLimitReached"] = True
         return trusted_summary, low_confidence_summary, updated_png_recovery_progress
-
-    def _reconstruct_png_payload_fragments(
-        self, disk, candidate_catalog, signature_offsets, ranges, *,
-        volume_start, volume_end, cluster_size, source, volume, source_id,
-        ranges_complete, cancelled=None,
-    ):
-        """Run the accepted, single-cut PNG payload search on trusted scan ranges."""
-        from dataclasses import asdict
-        from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
-            PNGIDATPayloadFragmentReconstructor, PNGIDATPayloadSearchLimits,
-        )
-
-        summary = {
-            "enabled": True,
-            "strategy": "single_cluster_aligned_idat_payload_cut",
-            "status": "not_run",
-            "classification": "inconclusive_search",
-            "stopReason": "signature_discovery_incomplete",
-            "signaturesSeen": len(signature_offsets),
-            "cutsConsidered": 0,
-            "continuationOffsetsConsidered": 0,
-            "combinationsEvaluated": 0,
-            "candidateEvaluations": 0,
-            "constraintRejections": 0,
-            "structuralRejections": 0,
-            "structuralHypotheses": 0,
-            "catalogCandidatesAdded": 0,
-            "pendingCombinations": None,
-            "bytesRead": 0,
-            "uniqueBytesRead": 0,
-            "readOperations": 0,
-            "elapsedSeconds": 0.0,
-            "retainedBytesEstimate": 0,
-            "retainedMemoryDefinition": (
-                "Search frontier, candidate byte strings, hypotheses and metadata; not process RSS"
-            ),
-            "integrity": "unknown_without_independent_original_hash",
-        }
-        if not ranges_complete:
-            return summary
-        summary["stopReason"] = "no_png_signatures" if not signature_offsets else "search_pending"
-        if not signature_offsets:
-            summary["status"] = "complete"
-            summary["classification"] = "rejected"
-            summary["stopReason"] = "no_png_signatures"
-            summary["pendingCombinations"] = 0
-            return summary
-
-        def identity_is_current(expected_source_id):
-            try:
-                if expected_source_id != source_id:
-                    return False
-                if source.source_type == "physical_disk" and self.source_resolver is not None:
-                    return self.source_resolver(volume.disk_number).source_id == source_id
-                validate_source = getattr(disk, "validate_source", None)
-                return callable(validate_source) and validate_source() == source_id
-            except Exception:
-                return False
-
-        if not identity_is_current(source_id):
-            summary["stopReason"] = "source_identity_unavailable_or_changed"
-            summary["classification"] = "error"
-            summary["status"] = "stopped"
-            return summary
-
-        limits = PNGIDATPayloadSearchLimits()
-        result = PNGIDATPayloadFragmentReconstructor(
-            disk,
-            source_identity=source_id,
-            volume_start=volume_start,
-            volume_end=volume_end,
-            cluster_size=cluster_size,
-            identity_validator=identity_is_current,
-            limits=limits,
-            cancelled=cancelled or (lambda: False),
-        ).search(signature_offsets, ranges)
-        accepted = tuple(
-            CarvedContent(
-                offset=item.signature_offset,
-                extension=".png",
-                data=item.data,
-                strategy="png_fragment_reconstruction",
-                evidence={
-                    **item.evidence,
-                    "eligibleRanges": result.eligible_ranges,
-                },
-            )
-            for item in result.hypotheses
-            if result.classification == "unique_structural_hypothesis_in_scope"
-            and result.stop_reason == "search_exhausted"
-        )
-        candidates_added = candidate_catalog.add(
-            accepted,
-            ("Lost_Files_DeepScan", "PNGFragmentHypotheses"),
-            allocation_status="free",
-        )
-        summary.update({
-            "status": "complete" if result.stop_reason == "search_exhausted" else "stopped",
-            "classification": result.classification,
-            "stopReason": result.stop_reason,
-            "signaturesExamined": len(result.signature_offsets),
-            "cutsConsidered": result.cuts_considered,
-            "continuationOffsetsConsidered": result.continuation_offsets_considered,
-            "combinationsEvaluated": result.combinations,
-            "candidateEvaluations": result.candidate_evaluations,
-            "constraintRejections": result.constraint_rejections,
-            "structuralRejections": result.structural_rejections,
-            "structuralHypotheses": len(result.hypotheses),
-            "catalogCandidatesAdded": candidates_added,
-            "pendingCombinations": result.pending_combinations,
-            "bytesRead": result.bytes_read,
-            "uniqueBytesRead": result.unique_bytes_read,
-            "readOperations": result.read_operations,
-            "elapsedSeconds": result.elapsed_seconds,
-            "retainedBytesEstimate": result.retained_bytes_estimate,
-            "searchScope": (
-                "One cluster-aligned cut inside one IDAT payload and one continuation, "
-                "using observed signatures and the current trusted-free ranges"
-            ),
-            "limits": asdict(result.limits),
-        })
-        return summary
 
     def raw_png_recovery_results_are_current(self, source, snapshot, eligible_ranges,
                                              *, volume_start, volume_end):
@@ -1590,493 +1209,6 @@ class CatalogBuilder:
             if candidate_catalog.session_limit_reached:
                 summary[key]["stopReason"] = "session_limit"
                 summary[key]["sessionLimitReached"] = True
-        return summary
-
-    def _reconstruct_jpeg_candidates(
-        self, disk, candidate_catalog, carving, ranges, *, ranges_truncated,
-        volume_start, volume_end, cluster_size, source, volume, source_id,
-        operation_budget, cancelled, scope_pending, scope_complete,
-    ):
-        """Run one aggregate-bounded advanced JPEG operation on trusted free ranges."""
-        from infrastructure.carving.jpeg_fragment_reconstructor import (
-            JPEGFragmentReconstructor, JPEGFragmentReference, JPEGReconstructionLimits,
-        )
-        from infrastructure.formats.jpeg.exif_thumbnail import (
-            ExifThumbnailLimits, extract_exif_jpeg_thumbnail,
-        )
-
-        usage = operation_budget if isinstance(operation_budget, dict) else {}
-        defaults = {
-            "jpegSignaturesSeen": 0, "jpegSignaturesExamined": 0,
-            "jpegTwoExtentHypotheses": 0, "jpegThreeExtentHypotheses": 0,
-            "jpegUnsupportedCandidates": 0,
-            "jpegWorkUnits": 0, "jpegSourceBytes": 0,
-            "jpegReadOperations": 0, "jpegElapsedSeconds": 0.0,
-            "jpegRetainedBytes": 0, "jpegHypotheses": 0,
-            "jpegCandidatesAdded": 0, "jpegStopReason": "pending",
-            "jpegSignatureDiscoveryTruncated": False,
-            "jpegSignatureHistoryComplete": True,
-            "jpegInputStateBytes": 0,
-            "jpegExifParentsExamined": 0,
-        }
-        for name, default in defaults.items():
-            usage.setdefault(name, default)
-        eligible_ranges = usage.setdefault("jpegEligibleRanges", set())
-        signature_offsets = usage.setdefault("jpegSignatureOffsets", set())
-        if not isinstance(eligible_ranges, set) or not isinstance(signature_offsets, set):
-            raise ValueError("JPEG operation state is invalid")
-        eligible_range_limit_hit = False
-        for start, end in ranges:
-            item = (int(start), int(end))
-            if item in eligible_ranges:
-                continue
-            if len(eligible_ranges) >= JPEGFragmentReconstructor.MAX_ELIGIBLE_RANGES:
-                eligible_range_limit_hit = True
-                break
-            eligible_ranges.add(item)
-        for offset in carving.jpeg_signature_offsets:
-            value = int(offset)
-            if value in signature_offsets:
-                continue
-            if len(signature_offsets) >= self.JPEG_ADVANCED_MAX_SIGNATURES:
-                usage["jpegSignatureDiscoveryTruncated"] = True
-                break
-            signature_offsets.add(value)
-        usage["jpegSignaturesSeen"] = len(signature_offsets)
-        usage["jpegSignatureDiscoveryTruncated"] = bool(
-            usage["jpegSignatureDiscoveryTruncated"] or carving.jpeg_signature_set_truncated
-        )
-        input_state_bytes = (
-            sys.getsizeof(eligible_ranges)
-            + sum(sys.getsizeof(item) + sum(sys.getsizeof(value) for value in item)
-                  for item in eligible_ranges)
-            + sys.getsizeof(signature_offsets)
-            + sum(sys.getsizeof(value) for value in signature_offsets)
-        )
-        state_growth = max(0, input_state_bytes - int(usage["jpegInputStateBytes"]))
-        usage["jpegInputStateBytes"] = input_state_bytes
-        usage["jpegRetainedBytes"] += state_growth
-
-        summary = {
-            "enabled": True,
-            "status": "not_run",
-            "classification": "inconclusive_search",
-            "stopReason": "range_scope_incomplete",
-            "scopeComplete": bool(scope_complete),
-            "signatureDiscoveryComplete": bool(
-                scope_complete and not usage["jpegSignatureDiscoveryTruncated"]
-            ),
-            "eligibleSignatures": len(signature_offsets),
-            "signaturesExamined": int(usage["jpegSignaturesExamined"]),
-            "unexaminedSignatures": max(
-                0, len(signature_offsets) - int(usage["jpegSignaturesExamined"]),
-            ),
-            "twoExtentHypotheses": 0,
-            "threeExtentHypotheses": 0,
-            "unsupportedCandidates": int(usage["jpegUnsupportedCandidates"]),
-            "structuralHypotheses": int(usage["jpegHypotheses"]),
-            "catalogCandidatesAdded": int(usage["jpegCandidatesAdded"]),
-            "bytesRead": int(usage["jpegSourceBytes"]),
-            "readOperations": int(usage["jpegReadOperations"]),
-            "candidateWorkUnits": int(usage["jpegWorkUnits"]),
-            "elapsedSeconds": float(usage["jpegElapsedSeconds"]),
-            "retainedBytesEstimate": int(usage["jpegRetainedBytes"]),
-            "retainedMemoryDefinition": (
-                "Eligible range/signature sets, reconstructor retained state and accepted "
-                "candidate buffers during catalog construction; excludes process RSS and "
-                "ordinary carver buffers"
-            ),
-            "limits": {
-                "maxSignatures": self.JPEG_ADVANCED_MAX_SIGNATURES,
-                "candidateWorkUnits": self.JPEG_ADVANCED_MAX_WORK_UNITS,
-                "sourceReadBytes": self.JPEG_ADVANCED_MAX_SOURCE_BYTES,
-                "sourceReadOperations": self.JPEG_ADVANCED_MAX_READ_OPERATIONS,
-                "candidateBytes": self.JPEG_ADVANCED_MAX_CANDIDATE_BYTES,
-                "seconds": self.JPEG_ADVANCED_MAX_SECONDS,
-                "retainedBytes": self.JPEG_ADVANCED_MAX_RETAINED_BYTES,
-            },
-            "integrity": "unknown",
-            "historicalAttribution": "unknown",
-        }
-
-        eligible_ranges = tuple(sorted(eligible_ranges))
-        if eligible_range_limit_hit:
-            summary.update(status="stopped", stopReason="eligible_range_limit")
-            usage["jpegStopReason"] = "eligible_range_limit"
-            return summary
-        if (len(eligible_ranges) > JPEGFragmentReconstructor.MAX_ELIGIBLE_RANGES
-                or any(start < volume_start or end > volume_end or end <= start
-                       for start, end in eligible_ranges)):
-            summary.update(status="stopped", stopReason="eligible_range_limit")
-            usage["jpegStopReason"] = "eligible_range_limit"
-            return summary
-        if not usage["jpegSignatureHistoryComplete"]:
-            summary.update(
-                status="stopped",
-                classification="inconclusive_search",
-                stopReason="signature_history_incomplete",
-                scopeComplete=False,
-                signatureDiscoveryComplete=False,
-            )
-            usage["jpegStopReason"] = "signature_history_incomplete"
-            return summary
-        if not scope_complete:
-            if scope_pending:
-                summary.update(status="pending", stopReason="range_page_pending")
-            else:
-                summary.update(status="stopped", stopReason=(
-                    "signature_limit" if usage["jpegSignatureDiscoveryTruncated"]
-                    else "range_scope_incomplete"
-                ))
-                usage["jpegStopReason"] = summary["stopReason"]
-            return summary
-        if usage["jpegSignatureDiscoveryTruncated"]:
-            summary.update(status="stopped", stopReason="signature_limit")
-            usage["jpegStopReason"] = "signature_limit"
-            return summary
-        if len(signature_offsets) > self.JPEG_ADVANCED_MAX_SIGNATURES:
-            summary.update(status="stopped", stopReason="signature_limit")
-            summary["unexaminedSignatures"] = len(signature_offsets)
-            usage["jpegStopReason"] = "signature_limit"
-            return summary
-
-        def identity_is_current(expected_identity):
-            if expected_identity != source_id:
-                return False
-            try:
-                if source.source_type == "physical_disk" and self.source_resolver is not None:
-                    if self.source_resolver(volume.disk_number).source_id != source_id:
-                        return False
-                validate_source = getattr(disk, "validate_source", None)
-                if callable(validate_source):
-                    return validate_source() == source_id
-                return source.source_type == "physical_disk" and self.source_resolver is not None
-            except Exception:
-                return False
-
-        jpeg_source = _JPEGSourceAdapter(disk, source_id, identity_is_current)
-        if not identity_is_current(source_id):
-            summary.update(status="stopped", stopReason="source_identity_changed")
-            usage["jpegStopReason"] = "source_identity_changed"
-            return summary
-
-        started = time.monotonic()
-        accepted_thumbnails = []
-        thumbnail_results = []
-        for item in carving.files:
-            if item.extension.casefold() not in {".jpg", ".jpeg"}:
-                continue
-            if usage["jpegExifParentsExamined"] >= self.JPEG_ADVANCED_MAX_SIGNATURES:
-                break
-            if cancelled is not None and cancelled():
-                usage["jpegStopReason"] = "cancelled"
-                break
-            if not any(low <= item.offset and item.offset + item.size_bytes <= high
-                       for low, high in eligible_ranges):
-                continue
-            remaining_bytes = self.JPEG_ADVANCED_MAX_SOURCE_BYTES - usage["jpegSourceBytes"]
-            remaining_ops = self.JPEG_ADVANCED_MAX_READ_OPERATIONS - usage["jpegReadOperations"]
-            remaining_time = self.JPEG_ADVANCED_MAX_SECONDS - usage["jpegElapsedSeconds"]
-            remaining_memory = self.JPEG_ADVANCED_MAX_RETAINED_BYTES - usage["jpegRetainedBytes"]
-            if min(remaining_bytes, remaining_ops, remaining_memory) <= 0 or remaining_time <= 0:
-                usage["jpegStopReason"] = "resource_limit"
-                break
-            exif_limits = ExifThumbnailLimits(
-                max_parent_bytes=min(2 * 1024 * 1024, remaining_bytes),
-                max_component_bytes=min(256 * 1024, remaining_memory),
-                max_source_bytes=min(2 * 1024 * 1024, remaining_bytes),
-                max_read_operations=min(128, remaining_ops),
-                max_retained_bytes=min(16 * 1024 * 1024, remaining_memory),
-                max_seconds=min(2.0, remaining_time),
-            )
-            result = extract_exif_jpeg_thumbnail(
-                jpeg_source,
-                item.offset,
-                limits=exif_limits,
-                cancelled=cancelled,
-            )
-            thumbnail_results.append(result)
-            usage["jpegExifParentsExamined"] += 1
-            usage["jpegSourceBytes"] += result.requested_source_bytes
-            usage["jpegReadOperations"] += result.read_operations
-            usage["jpegElapsedSeconds"] += result.elapsed_seconds
-            usage["jpegRetainedBytes"] = max(
-                usage["jpegRetainedBytes"], result.peak_transient_bytes_estimate,
-            )
-            source_range = result.component_source_range
-            if (result.status != "extracted" or source_range is None
-                    or result.component_size <= 0):
-                if result.status in {"cancelled", "resource_limited", "source_changed", "error"}:
-                    usage["jpegStopReason"] = result.reason
-                    break
-                continue
-            start, end = source_range
-            if (end - start != result.component_size
-                    or not any(low <= start and end <= high for low, high in eligible_ranges)):
-                thumbnail_results[-1] = result
-                continue
-            evidence = {
-                "strategy": "jpeg_exif_thumbnail",
-                "searchId": uuid.uuid4().hex,
-                "signatureOffset": item.offset,
-                "parentSourceRange": (item.offset, item.offset + item.size_bytes),
-                "sourceRanges": ((start, end),),
-                "orderedFragments": ({
-                    "logicalOffset": 0,
-                    "physicalOffset": start,
-                    "length": end - start,
-                },),
-                "eligibleRanges": eligible_ranges,
-                "candidateSha256": result.sha256,
-                "searchComplete": True,
-                "searchClassification": "unique_referenced_component_in_scope",
-                "validation": result.component_validation,
-                "metadataAssociation": result.metadata_association,
-                "parentCompleteness": result.parent_completeness,
-                "historicalIntegrity": "unknown",
-            }
-            accepted_thumbnails.append(CarvedContent(
-                start, ".jpg", result.data,
-                strategy="jpeg_exif_thumbnail", evidence=evidence,
-            ))
-            usage["jpegRetainedBytes"] = max(
-                usage["jpegRetainedBytes"],
-                usage["jpegRetainedBytes"] + len(result.data),
-            )
-        if accepted_thumbnails:
-            added = candidate_catalog.add(
-                accepted_thumbnails,
-                ("Lost_Files_DeepScan", "JPEGThumbnails"),
-                allocation_status="free",
-            )
-            usage["jpegCandidatesAdded"] += added
-            usage["jpegRetainedBytes"] += sum(len(item.data) for item in accepted_thumbnails)
-
-        search_offsets = tuple(sorted(signature_offsets))
-        fragment_candidates = []
-        search_outcomes = []
-        search_stopped = str(usage["jpegStopReason"]) != "pending"
-        for signature_index, signature_offset in enumerate(search_offsets):
-            if search_stopped:
-                break
-            if cancelled is not None and cancelled():
-                usage["jpegStopReason"] = "cancelled"
-                search_stopped = True
-                break
-            usage["jpegSignaturesExamined"] += 1
-            task_hypotheses = []
-            task_results = []
-            for strategy_index, strategy_name in enumerate(("two_extent", "three_extent")):
-                tasks_left = max(
-                    1,
-                    (len(search_offsets) - signature_index) * (2 - strategy_index),
-                )
-                remaining_work = self.JPEG_ADVANCED_MAX_WORK_UNITS - usage["jpegWorkUnits"]
-                remaining_bytes = self.JPEG_ADVANCED_MAX_SOURCE_BYTES - usage["jpegSourceBytes"]
-                remaining_ops = self.JPEG_ADVANCED_MAX_READ_OPERATIONS - usage["jpegReadOperations"]
-                remaining_time = self.JPEG_ADVANCED_MAX_SECONDS - usage["jpegElapsedSeconds"]
-                remaining_memory = self.JPEG_ADVANCED_MAX_RETAINED_BYTES - usage["jpegRetainedBytes"]
-                if (min(remaining_work, remaining_bytes, remaining_ops, remaining_memory) <= 0
-                        or remaining_time <= 0):
-                    usage["jpegStopReason"] = "resource_limit"
-                    search_stopped = True
-                    break
-                limits = JPEGReconstructionLimits(
-                    max_candidate_work_units=max(1, remaining_work // tasks_left),
-                    max_source_bytes=max(1, remaining_bytes // tasks_left),
-                    max_read_operations=max(1, remaining_ops // tasks_left),
-                    max_candidate_bytes=self.JPEG_ADVANCED_MAX_CANDIDATE_BYTES,
-                    max_seconds=max(0.001, remaining_time / tasks_left),
-                    max_retained_bytes=max(1, remaining_memory // tasks_left),
-                )
-                reconstructor = JPEGFragmentReconstructor(
-                    jpeg_source,
-                    source_identity=source_id,
-                    volume_start=volume_start,
-                    volume_end=volume_end,
-                    cluster_size=cluster_size,
-                    limits=limits,
-                    cancelled=cancelled,
-                )
-                if strategy_name == "two_extent":
-                    result = reconstructor.reconstruct(
-                        signature_offset=signature_offset,
-                        eligible_ranges=eligible_ranges,
-                    )
-                else:
-                    result = reconstructor.reconstruct_three_extents(
-                        signature_offset=signature_offset,
-                        eligible_ranges=eligible_ranges,
-                    )
-                task_results.append(result)
-                if strategy_name == "two_extent":
-                    usage["jpegTwoExtentHypotheses"] += len(result.hypotheses)
-                else:
-                    usage["jpegThreeExtentHypotheses"] += len(result.hypotheses)
-                usage["jpegUnsupportedCandidates"] += result.unsupported_candidates
-                usage["jpegWorkUnits"] += result.candidate_work_units
-                usage["jpegSourceBytes"] += result.requested_bytes
-                usage["jpegReadOperations"] += result.source_read_operations
-                usage["jpegElapsedSeconds"] += result.elapsed_seconds
-                usage["jpegRetainedBytes"] = max(
-                    usage["jpegRetainedBytes"],
-                    usage["jpegRetainedBytes"] + result.peak_transient_bytes_estimate,
-                    result.retained_bytes_estimate,
-                )
-                task_hypotheses.extend(result.hypotheses)
-                if result.stop_reason == "ambiguous":
-                    usage["jpegStopReason"] = "ambiguous"
-                    search_stopped = True
-                    break
-                elif result.stop_reason != "search_exhausted":
-                    usage["jpegStopReason"] = result.stop_reason
-                    search_stopped = True
-                    break
-            distinct = {}
-            for hypothesis in task_hypotheses:
-                normalized_fragments = []
-                for item in hypothesis.fragments:
-                    if (normalized_fragments
-                            and normalized_fragments[-1].physical_offset
-                            + normalized_fragments[-1].physical_length == item.physical_offset
-                            and normalized_fragments[-1].logical_offset
-                            + normalized_fragments[-1].physical_length == item.logical_offset):
-                        previous = normalized_fragments[-1]
-                        normalized_fragments[-1] = JPEGFragmentReference(
-                            previous.physical_offset,
-                            previous.physical_length + item.physical_length,
-                            previous.logical_offset,
-                        )
-                    else:
-                        normalized_fragments.append(item)
-                normalized_fragments = tuple(normalized_fragments)
-                ordered_ranges = tuple(
-                    (item.physical_offset, item.physical_offset + item.physical_length)
-                    for item in normalized_fragments
-                )
-                key = (hashlib.sha256(hypothesis.data).hexdigest(), ordered_ranges)
-                distinct[key] = (hypothesis, normalized_fragments)
-            usage["jpegHypotheses"] += len(distinct)
-            search_outcomes.append({
-                "signatureOffset": signature_offset,
-                "classification": (
-                    "ambiguous" if len(distinct) > 1 else
-                    "ambiguous" if any(item.stop_reason == "ambiguous" for item in task_results) else
-                    "unique_structural_hypothesis_in_scope" if len(distinct) == 1
-                    and not search_stopped else
-                    "no_hypothesis" if not distinct and not search_stopped
-                    else "inconclusive_search"
-                ),
-                "twoExtentStopReason": (
-                    task_results[0].stop_reason if task_results else "not_run"
-                ),
-                "threeExtentStopReason": (
-                    task_results[1].stop_reason if len(task_results) > 1 else "not_run"
-                ),
-                "hypotheses": len(distinct),
-            })
-            if len(distinct) > 1:
-                usage["jpegStopReason"] = "ambiguous"
-                search_stopped = True
-                continue
-            if len(distinct) == 1 and not search_stopped:
-                hypothesis, normalized_fragments = next(iter(distinct.values()))
-                if (usage["jpegRetainedBytes"] + len(hypothesis.data)
-                        > self.JPEG_ADVANCED_MAX_RETAINED_BYTES):
-                    usage["jpegStopReason"] = "retained_memory_limit"
-                    search_stopped = True
-                    continue
-                ordered_ranges = tuple(
-                    (item.physical_offset, item.physical_offset + item.physical_length)
-                    for item in normalized_fragments
-                )
-                evidence = {
-                    "strategy": "jpeg_fragment_reconstruction",
-                    "searchId": uuid.uuid4().hex,
-                    "signatureOffset": signature_offset,
-                    "sourceRanges": ordered_ranges,
-                    "orderedFragments": tuple({
-                        "logicalOffset": item.logical_offset,
-                        "physicalOffset": item.physical_offset,
-                        "length": item.physical_length,
-                    } for item in normalized_fragments),
-                    "eligibleRanges": eligible_ranges,
-                    "candidateSha256": hashlib.sha256(hypothesis.data).hexdigest(),
-                    "searchComplete": True,
-                    "searchClassification": "unique_structural_hypothesis_in_scope",
-                    "validation": "baseline_entropy_valid",
-                    "extentCount": len(normalized_fragments),
-                    "historicalIntegrity": "unknown",
-                }
-                fragment_candidates.append(CarvedContent(
-                    signature_offset, ".jpg", hypothesis.data,
-                    strategy="jpeg_fragment_reconstruction", evidence=evidence,
-                ))
-                usage["jpegRetainedBytes"] += len(hypothesis.data)
-        if usage["jpegStopReason"] in {"pending", "search_exhausted"}:
-            usage["jpegStopReason"] = "search_exhausted"
-        if not search_stopped and len(search_outcomes) == len(search_offsets):
-            usage["jpegStopReason"] = "search_exhausted"
-        if usage["jpegStopReason"] == "search_exhausted" and fragment_candidates:
-            added = candidate_catalog.add(
-                fragment_candidates,
-                ("Lost_Files_DeepScan", "JPEGFragmentHypotheses"),
-                allocation_status="free",
-            )
-            usage["jpegCandidatesAdded"] += added
-
-        elapsed_this_call = max(0.0, time.monotonic() - started)
-        # The operation budget counts actual algorithm-reported times; this
-        # wall-clock observation catches adapter and coordination overhead too.
-        usage["jpegElapsedSeconds"] = max(
-            usage["jpegElapsedSeconds"], elapsed_this_call,
-        )
-        if usage["jpegStopReason"] == "search_exhausted":
-            classification = (
-                "ambiguous" if any(item["classification"] == "ambiguous" for item in search_outcomes)
-                else "unique_structural_hypothesis_in_scope" if fragment_candidates
-                else "no_hypothesis"
-            )
-            status = "complete"
-        elif usage["jpegStopReason"] == "ambiguous":
-            classification, status = "ambiguous", "complete"
-        elif usage["jpegStopReason"] in {"cancelled", "source_identity_changed"}:
-            classification, status = usage["jpegStopReason"], "stopped"
-        elif usage["jpegStopReason"] == "pending":
-            classification, status = "no_hypothesis", "complete"
-        else:
-            classification, status = "inconclusive_search", "stopped"
-        summary.update({
-            "status": status,
-            "classification": classification,
-            "stopReason": usage["jpegStopReason"],
-            "signaturesExamined": int(usage["jpegSignaturesExamined"]),
-            "exifParentsExamined": int(usage["jpegExifParentsExamined"]),
-            "unexaminedSignatures": max(
-                0, len(signature_offsets) - int(usage["jpegSignaturesExamined"]),
-            ),
-            "structuralHypotheses": int(usage["jpegHypotheses"]),
-            "twoExtentHypotheses": int(usage["jpegTwoExtentHypotheses"]),
-            "threeExtentHypotheses": int(usage["jpegThreeExtentHypotheses"]),
-            "unsupportedCandidates": int(usage["jpegUnsupportedCandidates"]),
-            "catalogCandidatesAdded": int(usage["jpegCandidatesAdded"]),
-            "bytesRead": int(usage["jpegSourceBytes"]),
-            "readOperations": int(usage["jpegReadOperations"]),
-            "candidateWorkUnits": int(usage["jpegWorkUnits"]),
-            "elapsedSeconds": float(usage["jpegElapsedSeconds"]),
-            "retainedBytesEstimate": int(usage["jpegRetainedBytes"]),
-            "thumbnailOutcomes": [{
-                "parentOffset": item.jpeg_offset,
-                "status": item.status,
-                "reason": item.reason,
-                "componentRange": item.component_source_range,
-                "componentSize": item.component_size,
-                "validation": item.component_validation,
-                "metadataAssociation": item.metadata_association,
-                "historicalIntegrity": "unknown",
-            } for item in thumbnail_results],
-            "searchOutcomes": search_outcomes,
-        })
         return summary
 
     @staticmethod

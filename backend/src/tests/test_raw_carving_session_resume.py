@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from application.session import RecoverySession
+from application.workflows.catalog_continuation import range_collection_byte_cap_stalled
 from application.workflows.catalog_scan import CatalogScanWorkflow
 from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
@@ -989,10 +990,10 @@ class RawCarvingSessionResumeTests(unittest.TestCase):
             "rangePage": {"byteLimitReached": True, "pendingRangeCount": 1},
         })
 
-        self.assertTrue(CatalogScanWorkflow._range_collection_byte_cap_stalled(snapshot))
+        self.assertTrue(range_collection_byte_cap_stalled(snapshot))
 
         snapshot.content_carving_summary["rangePage"]["byteLimitReached"] = False
-        self.assertFalse(CatalogScanWorkflow._range_collection_byte_cap_stalled(snapshot))
+        self.assertFalse(range_collection_byte_cap_stalled(snapshot))
 
     def test_increased_scan_budget_invalidates_limited_catalog_and_retries_scope(self):
         data, _expected = make_image(((128, b"budget-resume"),))
