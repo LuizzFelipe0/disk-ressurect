@@ -817,10 +817,13 @@ class RawCarvingSessionResumeTests(unittest.TestCase):
         self.assertEqual(retained_node.record.resident_data, None)
         self.assertEqual(len(retained_node.record.raw_source_ranges), 1)
         raw_start, raw_end = retained_node.record.raw_source_ranges[0]
+        expected_offset = int(
+            os.path.splitext(old_candidate.name)[0].removeprefix("Carved_"), 16,
+        )
         self.assertEqual(raw_end - raw_start, retained_node.record.file_size)
         self.assertEqual(
             retained_node.record.raw_source_ranges,
-            ((raw_start, raw_end),),
+            ((expected_offset, expected_offset + retained_node.record.file_size),),
         )
         self.assertEqual(
             hashlib.sha256(
