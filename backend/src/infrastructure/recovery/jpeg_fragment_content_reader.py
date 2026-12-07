@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from infrastructure.formats.jpeg.entropy import validate_baseline_jpeg
 from infrastructure.formats.jpeg.validator import valid_jpeg
-from infrastructure.recovery.png_fragment_content_reader import (
+from infrastructure.recovery.fragment_content_reference_reader import (
     FragmentContentReferenceReader,
 )
 from modules.recovery.entities import ContentReadError

@@ -147,6 +147,23 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                         violations.append(f"{path.relative_to(SRC_ROOT)}:{node.lineno}")
         self.assertEqual([], violations)
 
+    def test_jpeg_and_png_fragment_readers_share_a_format_neutral_reference_reader(self):
+        jpeg_path = SRC_ROOT / "infrastructure" / "recovery" / "jpeg_fragment_content_reader.py"
+        png_path = SRC_ROOT / "infrastructure" / "recovery" / "png_fragment_content_reader.py"
+        jpeg_imports = {
+            node.module for node in ast.walk(ast.parse(jpeg_path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.ImportFrom)
+        }
+        png_imports = {
+            node.module for node in ast.walk(ast.parse(png_path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.ImportFrom)
+        }
+        shared = "infrastructure.recovery.fragment_content_reference_reader"
+
+        self.assertIn(shared, jpeg_imports)
+        self.assertIn(shared, png_imports)
+        self.assertNotIn("infrastructure.recovery.png_fragment_content_reader", jpeg_imports)
+
 
 if __name__ == "__main__":
     unittest.main()
