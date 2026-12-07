@@ -170,9 +170,9 @@ class DeepScanRepositoryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
             cache_path = os.path.join(directory, "deep_scan_cache.json")
-            JsonDeepScanRepository(cache_path).save(original_disk, [volume])
+            JsonDeepScanRepository(cache_path, disk_mapper=safe_test_disk_mapper).save(original_disk, [volume])
 
-            restored = JsonDeepScanRepository(cache_path).load(different_disk)
+            restored = JsonDeepScanRepository(cache_path, disk_mapper=safe_test_disk_mapper).load(different_disk)
 
         self.assertIsNone(restored)
 
@@ -185,9 +185,9 @@ class DeepScanRepositoryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
             cache_path = os.path.join(directory, "deep_scan_cache.json")
-            JsonDeepScanRepository(cache_path).save(disk, [volume])
+            JsonDeepScanRepository(cache_path, disk_mapper=safe_test_disk_mapper).save(disk, [volume])
 
-            restored = JsonDeepScanRepository(cache_path).load(disk)
+            restored = JsonDeepScanRepository(cache_path, disk_mapper=safe_test_disk_mapper).load(disk)
 
         self.assertIsNone(restored)
 

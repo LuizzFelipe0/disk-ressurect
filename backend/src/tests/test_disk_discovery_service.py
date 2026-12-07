@@ -41,7 +41,9 @@ class DiskDiscoveryServiceCheckpointTests(unittest.TestCase):
     def test_interrupted_deep_scan_resumes_from_saved_checkpoint(self):
         inventory = InterruptibleInventory()
         with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
-            repository = JsonDeepScanRepository(os.path.join(directory, "scans.json"))
+            repository = JsonDeepScanRepository(
+                os.path.join(directory, "scans.json"), disk_mapper=lambda _path: {999},
+            )
             disk_service = DiskService(inventory, repository)
             service = DeepScanService(inventory, disk_service, repository, repository)
 
