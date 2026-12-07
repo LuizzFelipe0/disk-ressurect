@@ -19,16 +19,20 @@ def _box(kind, payload):
 
 
 def _movie(sample_data):
+    def fullbox(kind, payload):
+        return _box(kind, b"\x00" * 4 + payload)
+
     ftyp = _box(b"ftyp", b"isom\x00\x00\x00\x00isom")
-    stsz = _box(b"stsz", b"\x00" * 4 + struct.pack(">II", len(sample_data), 1))
-    stco_payload = b"\x00" * 4 + struct.pack(">II", 1, 0)
-    stco = _box(b"stco", stco_payload)
-    stbl = _box(b"stbl", stsz + stco)
+    stsd = fullbox(b"stsd", struct.pack(">I", 1) + _box(b"avc1", bytes(78)))
+    stts = fullbox(b"stts", struct.pack(">III", 1, 1, 1))
+    stsc = fullbox(b"stsc", struct.pack(">IIII", 1, 1, 1, 1))
+    stsz = fullbox(b"stsz", struct.pack(">II", len(sample_data), 1))
+    tables = stsd + stts + stsc + stsz
+    moov_size = 40 + len(tables) + 20
+    sample_offset = len(ftyp) + moov_size + 8
+    stco = fullbox(b"stco", struct.pack(">II", 1, sample_offset))
+    stbl = _box(b"stbl", tables + stco)
     moov = _box(b"moov", _box(b"trak", _box(b"mdia", _box(b"minf", stbl))))
-    sample_offset = len(ftyp) + len(moov) + 8
-    stco_payload = b"\x00" * 4 + struct.pack(">II", 1, sample_offset)
-    stco = _box(b"stco", stco_payload)
-    moov = _box(b"moov", _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", stsz + stco)))))
     return ftyp + moov + _box(b"mdat", sample_data), sample_offset
 
 
@@ -95,9 +99,10 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
             hashlib.sha256(item).digest() == hashlib.sha256(original).digest()
             for item in structural_hypotheses
         ))
-        # The structural validator does not inspect stco/stsz or decode samples.
+        # Both tables remain consistent and sample bytes are not decoded, so
+        # structure alone cannot distinguish the original payload from a decoy.
 
-    def test_missing_or_invalid_sample_offsets_are_invisible_to_top_level_validator(self):
+    def test_missing_or_invalid_sample_offsets_are_rejected(self):
         sample = bytes(range(32))
         ftyp = _box(b"ftyp", b"isom\x00\x00\x00\x00isom")
         no_sample_table = ftyp + _box(b"moov", b"") + _box(b"mdat", sample)
@@ -106,8 +111,8 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         stco_type = invalid_offset.index(b"stco")
         invalid_offset[stco_type + 12:stco_type + 16] = b"\xff" * 4
 
-        self.assertEqual(".mp4", validate_additional_candidate(no_sample_table).extension)
-        self.assertEqual(".mp4", validate_additional_candidate(bytes(invalid_offset)).extension)
+        self.assertIsNone(validate_additional_candidate(no_sample_table))
+        self.assertIsNone(validate_additional_candidate(bytes(invalid_offset)))
 
     def test_partial_sample_overwrite_stays_top_level_valid_but_fails_oracle_hash(self):
         sample = bytes(range(128))
@@ -115,7 +120,7 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         overwritten = bytearray(original)
         overwritten[sample_offset + 24:sample_offset + 32] = b"OVERWRIT"
 
-        self.assertEqual(".mp4", validate_additional_candidate(bytes(overwritten)).extension)
+        self.assertIsNotNone(validate_additional_candidate(bytes(overwritten)))
         self.assertNotEqual(hashlib.sha256(original).digest(),
                             hashlib.sha256(overwritten).digest())
 
@@ -133,7 +138,7 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         stats = {item.extension: item for item in result.format_stats}
         self.assertEqual(0, stats[".mp4"].files_found)
 
-    def test_moof_is_a_container_fragment_not_physical_fragment_evidence(self):
+    def test_standalone_moof_without_track_initialization_is_not_a_complete_movie(self):
         candidate = (
             _box(b"ftyp", b"isom\x00\x00\x00\x00isom")
             + _box(b"moof", b"synthetic fragment metadata")
@@ -142,8 +147,7 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
 
         result = validate_additional_candidate(candidate)
 
-        self.assertIsNotNone(result)
-        self.assertEqual(".mp4", result.extension)
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

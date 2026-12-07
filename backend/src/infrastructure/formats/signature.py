@@ -1,4 +1,5 @@
 import os
+import mmap
 import zlib
 import zipfile
 
@@ -10,6 +11,7 @@ from infrastructure.formats.registry import (
     format_for_extension,
 )
 from infrastructure.formats.mp3.validator import parse_frame_header, parse_id3v2_header
+from infrastructure.formats.additional import validate_iso_bmff_candidate
 
 
 class FileSignatureValidator:
@@ -56,6 +58,18 @@ class FileSignatureValidator:
             )
             if validation.status != "valid":
                 return validation.reason or "MP3 candidate has no valid Layer III frame sequence"
+            return ""
+        if extension in {".mp4", ".mov"}:
+            try:
+                if os.path.getsize(path) == 0:
+                    return "ISO-BMFF candidate is empty"
+                with open(path, "rb") as content:
+                    with mmap.mmap(content.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                        result = validate_iso_bmff_candidate(mapped)
+            except (OSError, ValueError, OverflowError, MemoryError):
+                return "ISO-BMFF candidate could not be read for bounded structural validation"
+            if result is None or result.extension != extension:
+                return "ISO-BMFF box or supported sample-table bounds are invalid"
             return ""
         definition = format_for_extension(extension)
         required_member = (

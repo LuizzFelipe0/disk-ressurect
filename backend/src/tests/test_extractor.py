@@ -57,8 +57,23 @@ def make_mov():
     def box(kind, payload):
         return (len(payload) + 8).to_bytes(4, "big") + kind + payload
 
-    return (box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ")
-            + box(b"mdat", b"media") + box(b"moov", b"metadata"))
+    def fullbox(kind, payload):
+        return box(kind, b"\x00" * 4 + payload)
+
+    ftyp = box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ")
+    media = b"media"
+    stsd = fullbox(b"stsd", (1).to_bytes(4, "big") + box(b"avc1", bytes(78)))
+    stts = fullbox(b"stts", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsc = fullbox(b"stsc", (1).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                   + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsz = fullbox(b"stsz", len(media).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    tables = stsd + stts + stsc + stsz
+    offset = len(ftyp) + 40 + len(tables) + 20 + 8
+    stco = fullbox(b"stco", (1).to_bytes(4, "big") + offset.to_bytes(4, "big"))
+    moov = box(b"moov", box(b"trak", box(b"mdia", box(
+        b"minf", box(b"stbl", tables + stco),
+    ))))
+    return ftyp + moov + box(b"mdat", media)
 
 
 class ExtractorOfficeFormatTests(unittest.TestCase):

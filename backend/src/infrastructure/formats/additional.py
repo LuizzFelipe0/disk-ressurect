@@ -26,6 +26,11 @@ ISO_BMFF_FILE_TYPE = REGISTRY_ISO_BMFF_FILE_TYPE
 
 MAX_ZIP_ENTRIES = 4096
 MAX_ISO_BMFF_BOXES = 65536
+MAX_ISO_BMFF_DEPTH = 16
+MAX_ISO_BMFF_FTYP_BYTES = 1024 * 1024
+# Keeps per-entry work bounded; entries are parsed on demand without building
+# Python lists proportional to the sample count.
+MAX_ISO_BMFF_TABLE_ENTRIES = 1_000_000
 MAX_RTF_NESTING = 1024
 MAX_COMPOUND_FILE_BYTES = 32 * 1024 * 1024
 
@@ -92,6 +97,16 @@ def validate_additional_candidate(data: bytes) -> AdditionalFormatCandidate | No
     office = _validate_ooxml(data)
     if office is not None:
         return office
+    return validate_iso_bmff_candidate(data)
+
+
+def validate_iso_bmff_candidate(data) -> AdditionalFormatCandidate | None:
+    """Validate bounded ISO-BMFF box structure and supported sample-table bounds.
+
+    This is a structural check, not a codec or playback test. It accepts
+    bytes-like random-access objects (including a read-only memory map) without
+    copying the complete media payload.
+    """
     return _validate_iso_bmff(data)
 
 
@@ -535,55 +550,253 @@ def _validate_central_directory(data, central_offset, central_size, entry_count,
     return office_extension
 
 
-def _validate_iso_bmff(data: bytes) -> AdditionalFormatCandidate | None:
+def _iso_box(data, offset, end, *, allow_to_end, counter):
+    if offset < 0 or end < offset or end - offset < 8:
+        return None
+    size32 = int.from_bytes(data[offset:offset + 4], "big")
+    box_type = bytes(data[offset + 4:offset + 8])
+    header_size = 8
+    if size32 == 1:
+        if end - offset < 16:
+            return None
+        box_size = int.from_bytes(data[offset + 8:offset + 16], "big")
+        header_size = 16
+    elif size32 == 0:
+        if not allow_to_end:
+            return None
+        box_size = end - offset
+    else:
+        box_size = size32
+    if box_type == b"uuid":
+        header_size += 16
+    if box_size < header_size or box_size > end - offset:
+        return None
+    counter[0] += 1
+    if counter[0] > MAX_ISO_BMFF_BOXES:
+        return None
+    return (box_type, offset + header_size, offset + box_size, offset,
+            offset + box_size, size32 == 0)
+
+
+def _iso_children(data, start, end, depth, counter, *, prefix=0):
+    if depth > MAX_ISO_BMFF_DEPTH or start + prefix > end:
+        return None
+    children = []
+    cursor = start + prefix
+    while cursor < end:
+        box = _iso_box(data, cursor, end, allow_to_end=False, counter=counter)
+        if box is None:
+            return None
+        children.append(box)
+        cursor = box[4]
+    return children if cursor == end else None
+
+
+def _iso_single(children, kind):
+    found = [box for box in children if box[0] == kind]
+    return found[0] if len(found) == 1 else None
+
+
+def _iso_fullbox(data, box):
+    if box[2] - box[1] < 4:
+        return None
+    return (int(data[box[1]]), int.from_bytes(data[box[1] + 1:box[1] + 4], "big"))
+
+
+def _iso_table(data, box, entry_width):
+    fullbox = _iso_fullbox(data, box)
+    if fullbox is None:
+        return None
+    version, flags = fullbox
+    if version != 0 or flags != 0 or box[2] - box[1] < 8:
+        return None
+    count = int.from_bytes(data[box[1] + 4:box[1] + 8], "big")
+    if count > MAX_ISO_BMFF_TABLE_ENTRIES or box[1] + 8 + count * entry_width != box[2]:
+        return None
+    return count
+
+
+def _validate_iso_sample_table(data, stbl, children, mdat_ranges, counter):
+    by_type = {}
+    for child in children:
+        by_type.setdefault(child[0], []).append(child)
+    table_types = {b"stsd", b"stts", b"stsc", b"stsz", b"stco", b"co64"}
+    if not table_types.intersection(by_type):
+        return False
+    if any(len(by_type.get(kind, ())) != 1 for kind in (b"stsd", b"stts", b"stsc", b"stsz")):
+        return False
+    if len(by_type.get(b"stco", ())) + len(by_type.get(b"co64", ())) != 1:
+        return False
+
+    stsd = by_type[b"stsd"][0]
+    stsd_fullbox = _iso_fullbox(data, stsd)
+    if stsd_fullbox is None or stsd_fullbox != (0, 0) or stsd[2] - stsd[1] < 8:
+        return False
+    description_count = int.from_bytes(data[stsd[1] + 4:stsd[1] + 8], "big")
+    descriptions = _iso_children(data, stsd[1] + 8, stsd[2], 6, counter)
+    if descriptions is None or len(descriptions) != description_count or description_count == 0:
+        return False
+
+    stsz = by_type[b"stsz"][0]
+    fullbox = _iso_fullbox(data, stsz)
+    if fullbox is None or fullbox != (0, 0) or stsz[2] - stsz[1] < 12:
+        return False
+    sample_size = int.from_bytes(data[stsz[1] + 4:stsz[1] + 8], "big")
+    sample_count = int.from_bytes(data[stsz[1] + 8:stsz[1] + 12], "big")
+    if sample_count > MAX_ISO_BMFF_TABLE_ENTRIES:
+        return False
+    if sample_size:
+        if stsz[1] + 12 != stsz[2]:
+            return False
+        sample_size_at = lambda _index: sample_size
+    else:
+        if stsz[1] + 12 + sample_count * 4 != stsz[2]:
+            return False
+        sample_size_at = lambda index: int.from_bytes(
+            data[stsz[1] + 12 + index * 4:stsz[1] + 16 + index * 4], "big",
+        )
+
+    stts = by_type[b"stts"][0]
+    stts_count = _iso_table(data, stts, 8)
+    if stts_count is None:
+        return False
+    timed_samples = sum(
+        int.from_bytes(data[position:position + 4], "big")
+        for position in range(stts[1] + 8, stts[2], 8)
+    )
+    if timed_samples != sample_count:
+        return False
+
+    stco = by_type.get(b"stco", by_type.get(b"co64"))[0]
+    offset_width = 4 if stco[0] == b"stco" else 8
+    chunk_count = _iso_table(data, stco, offset_width)
+    stsc = by_type[b"stsc"][0]
+    stsc_count = _iso_table(data, stsc, 12)
+    if chunk_count is None or stsc_count is None:
+        return False
+    if sample_count == 0:
+        return chunk_count == 0 and stsc_count == 0
+    if chunk_count == 0 or stsc_count == 0:
+        return False
+
+    previous_first = 0
+    for index in range(stsc_count):
+        position = stsc[1] + 8 + index * 12
+        first_chunk = int.from_bytes(data[position:position + 4], "big")
+        samples_per_chunk = int.from_bytes(data[position + 4:position + 8], "big")
+        sample_description = int.from_bytes(data[position + 8:position + 12], "big")
+        if (first_chunk <= previous_first or first_chunk < 1 or first_chunk > chunk_count
+                or samples_per_chunk < 1 or sample_description < 1
+                or sample_description > description_count):
+            return False
+        previous_first = first_chunk
+    if int.from_bytes(data[stsc[1] + 8:stsc[1] + 12], "big") != 1:
+        return False
+
+    sample_index = 0
+    map_index = 0
+    map_position = stsc[1] + 8
+    mapped_samples_per_chunk = int.from_bytes(data[map_position + 4:map_position + 8], "big")
+    for chunk_index in range(1, chunk_count + 1):
+        while map_index + 1 < stsc_count:
+            next_position = stsc[1] + 8 + (map_index + 1) * 12
+            next_first_chunk = int.from_bytes(data[next_position:next_position + 4], "big")
+            if next_first_chunk > chunk_index:
+                break
+            map_index += 1
+            map_position = next_position
+            mapped_samples_per_chunk = int.from_bytes(
+                data[map_position + 4:map_position + 8], "big",
+            )
+        samples_in_chunk = mapped_samples_per_chunk
+        if sample_index + samples_in_chunk > sample_count:
+            return False
+        chunk_bytes = sum(sample_size_at(index) for index in range(
+            sample_index, sample_index + samples_in_chunk,
+        ))
+        offset_position = stco[1] + 8 + (chunk_index - 1) * offset_width
+        chunk_offset = int.from_bytes(data[offset_position:offset_position + offset_width], "big")
+        if chunk_bytes <= 0 or not any(
+            mdat_start <= chunk_offset and chunk_offset + chunk_bytes <= mdat_end
+            for mdat_start, mdat_end in mdat_ranges
+        ):
+            return False
+        sample_index += samples_in_chunk
+    return sample_index == sample_count
+
+
+def _validate_iso_bmff(data) -> AdditionalFormatCandidate | None:
     if len(data) < 16 or data[4:8] != ISO_BMFF_FILE_TYPE:
         return None
     cursor = 0
-    box_count = 0
-    saw_ftyp = saw_mdat = saw_movie_metadata = False
+    counter = [0]
+    top_level = []
     movie_extension = ".mp4"
     while cursor < len(data):
-        if cursor + 8 > len(data):
+        box = _iso_box(data, cursor, len(data), allow_to_end=True, counter=counter)
+        if box is None:
             return None
-        size32 = int.from_bytes(data[cursor:cursor + 4], "big")
-        box_type = data[cursor + 4:cursor + 8]
-        header_size = 8
-        if size32 == 1:
-            if cursor + 16 > len(data):
-                return None
-            box_size = int.from_bytes(data[cursor + 8:cursor + 16], "big")
-            header_size = 16
-        elif size32 == 0:
-            box_size = len(data) - cursor
-        else:
-            box_size = size32
-        if box_size < header_size or cursor + box_size > len(data):
-            return None
+        box_type, payload_start, payload_end = box[:3]
         if cursor == 0 and box_type == ISO_BMFF_FILE_TYPE:
-            ftyp_payload = data[cursor + header_size:cursor + box_size]
-            if len(ftyp_payload) < 8 or (len(ftyp_payload) - 8) % 4 != 0:
+            ftyp_payload = data[payload_start:payload_end]
+            if (len(ftyp_payload) < 8 or len(ftyp_payload) > MAX_ISO_BMFF_FTYP_BYTES
+                    or (len(ftyp_payload) - 8) % 4 != 0):
                 return None
-            brands = (ftyp_payload[:4],) + tuple(
-                ftyp_payload[position:position + 4]
+            is_quicktime = bytes(ftyp_payload[:4]) == b"qt  " or any(
+                bytes(ftyp_payload[position:position + 4]) == b"qt  "
                 for position in range(8, len(ftyp_payload), 4)
             )
-            if b"qt  " in brands:
+            if is_quicktime:
                 movie_extension = ".mov"
-            saw_ftyp = True
-        elif box_type == b"mdat":
-            saw_mdat = True
-        elif box_type in (b"moov", b"moof"):
-            saw_movie_metadata = True
-        cursor += box_size
-        box_count += 1
-        if box_count > MAX_ISO_BMFF_BOXES:
-            return None
-        if size32 == 0:
+        top_level.append(box)
+        cursor = box[4]
+        if box[5]:
             break
-    if cursor == len(data) and saw_ftyp and saw_mdat and saw_movie_metadata:
+    if cursor != len(data) or not top_level or top_level[0][0] != ISO_BMFF_FILE_TYPE:
+        return None
+    mdat_ranges = tuple((box[1], box[2]) for box in top_level if box[0] == b"mdat")
+    moov_boxes = [box for box in top_level if box[0] == b"moov"]
+    moof_boxes = [box for box in top_level if box[0] == b"moof"]
+    if not mdat_ranges or not moov_boxes or moof_boxes:
+        return None
+
+    track_count = 0
+    sample_tables = []
+    for moov in moov_boxes:
+        children = _iso_children(data, moov[1], moov[2], 1, counter)
+        if children is None:
+            return None
+        tracks = [box for box in children if box[0] == b"trak"]
+        if not tracks:
+            return None
+        for track in tracks:
+            track_count += 1
+            track_children = _iso_children(data, track[1], track[2], 2, counter)
+            if track_children is None:
+                return None
+            mdia = _iso_single(track_children, b"mdia")
+            if mdia is None:
+                return None
+            mdia_children = _iso_children(data, mdia[1], mdia[2], 3, counter)
+            minf = _iso_single(mdia_children, b"minf") if mdia_children is not None else None
+            minf_children = _iso_children(data, minf[1], minf[2], 4, counter) if minf else None
+            stbl = _iso_single(minf_children, b"stbl") if minf_children is not None else None
+            stbl_children = _iso_children(data, stbl[1], stbl[2], 5, counter) if stbl else None
+            if stbl is None or stbl_children is None:
+                return None
+            if any(box[0] in {b"stsd", b"stts", b"stsc", b"stsz", b"stco", b"co64"}
+                   for box in stbl_children):
+                sample_tables.append((stbl, stbl_children))
+    if track_count == 0 or len(sample_tables) != track_count or not all(
+        _validate_iso_sample_table(data, table, children, mdat_ranges, counter)
+        for table, children in sample_tables
+    ):
+        return None
+
+    if cursor == len(data):
         return AdditionalFormatCandidate(
             movie_extension, len(data),
-            "ISO-BMFF top-level box bounds and ftyp/mdat/movie metadata; "
-            "QuickTime brand required for MOV classification",
+            "ISO-BMFF top-level and supported movie sample-table bounds; "
+            "media decoding and historical integrity are not established",
         )
     return None

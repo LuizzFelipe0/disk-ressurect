@@ -60,16 +60,42 @@ def mp4():
     def box(kind, payload):
         return (len(payload) + 8).to_bytes(4, "big") + kind + payload
 
-    return (box(b"ftyp", b"isom\x00\x00\x02\x00isom")
-            + box(b"mdat", b"media") + box(b"moov", b"metadata"))
+    def fullbox(kind, payload):
+        return box(kind, b"\x00" * 4 + payload)
+
+    ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    media = b"media"
+    stsd = fullbox(b"stsd", (1).to_bytes(4, "big") + box(b"avc1", bytes(78)))
+    stts = fullbox(b"stts", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsc = fullbox(b"stsc", (1).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                   + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsz = fullbox(b"stsz", len(media).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    tables = stsd + stts + stsc + stsz
+    moov_size = 40 + len(tables) + 20
+    offset = len(ftyp) + moov_size + 8
+    stco = fullbox(b"stco", (1).to_bytes(4, "big") + offset.to_bytes(4, "big"))
+    moov = box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", tables + stco)))))
+    return ftyp + moov + box(b"mdat", media)
 
 
 def mov():
     def box(kind, payload):
         return (len(payload) + 8).to_bytes(4, "big") + kind + payload
 
-    return (box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ")
-            + box(b"mdat", b"media") + box(b"moov", b"metadata"))
+    media = b"media"
+    ftyp = box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ")
+    def fullbox(kind, payload):
+        return box(kind, b"\x00" * 4 + payload)
+    stsd = fullbox(b"stsd", (1).to_bytes(4, "big") + box(b"avc1", bytes(78)))
+    stts = fullbox(b"stts", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsc = fullbox(b"stsc", (1).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                   + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsz = fullbox(b"stsz", len(media).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    tables = stsd + stts + stsc + stsz
+    offset = len(ftyp) + 40 + len(tables) + 20 + 8
+    stco = fullbox(b"stco", (1).to_bytes(4, "big") + offset.to_bytes(4, "big"))
+    moov = box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", tables + stco)))))
+    return ftyp + moov + box(b"mdat", media)
 
 
 def compound_office(kind="word"):
@@ -268,6 +294,26 @@ class RawContentCarverTests(unittest.TestCase):
                     "",
                 )
 
+    def test_mp4_extraction_validation_maps_large_mdat_without_copying_it(self):
+        media_size = 33 * 1024 * 1024
+        candidate = bytearray(mp4())
+        stsz = candidate.index(b"stsz")
+        candidate[stsz + 8:stsz + 12] = media_size.to_bytes(4, "big")
+        mdat_start = candidate.rfind(b"mdat") - 4
+        candidate[mdat_start:mdat_start + 4] = (media_size + 8).to_bytes(4, "big")
+        file_size = mdat_start + media_size + 8
+
+        with tempfile.TemporaryDirectory() as directory:
+            recovered_path = os.path.join(directory, "large.mp4")
+            with open(recovered_path, "wb") as recovered:
+                recovered.write(candidate)
+                recovered.truncate(file_size)
+            error = FileSignatureValidator.validate_container(
+                recovered_path, ".mp4", bytes(candidate[:8]),
+            )
+
+        self.assertEqual("", error)
+
     def test_finds_mp4_ftyp_marker_at_offset_four_across_scan_chunk_boundary(self):
         disk = FakeDisk(size=4096)
         candidate = mp4()
@@ -295,6 +341,41 @@ class RawContentCarverTests(unittest.TestCase):
         self.assertEqual(stats[".mp4"].candidates_examined, 1)
         self.assertEqual(stats[".mp4"].files_found, 1)
         self.assertEqual(stats[".mp4"].candidate_bytes_read, len(candidate))
+
+    def test_carves_mp4_with_extended_and_uuid_headers(self):
+        candidate = mp4()
+        ftyp_size = int.from_bytes(candidate[:4], "big")
+        ftyp = (b"\x00\x00\x00\x01ftyp" + (ftyp_size + 8).to_bytes(8, "big")
+                + candidate[8:ftyp_size])
+        moov_start = ftyp_size
+        moov_end = moov_start + int.from_bytes(candidate[moov_start:moov_start + 4], "big")
+        moov = candidate[moov_start:moov_end]
+        media = candidate[moov_end + 8:]
+        uuid = b"\x00\x00\x00\x1c" + b"uuid" + bytes(16) + b"test"
+        shifted = bytearray(moov)
+        stco = shifted.index(b"stco")
+        old_offset = int.from_bytes(shifted[stco + 12:stco + 16], "big")
+        shifted[stco + 12:stco + 16] = (old_offset + 8 + len(uuid)).to_bytes(4, "big")
+        source = ftyp + uuid + bytes(shifted) + (len(media) + 8).to_bytes(4, "big") + b"mdat" + media
+        disk = FakeDisk(size=len(source))
+        disk.data[:] = source
+
+        result = RawContentCarver(disk).scan(((0, len(source)),))
+        candidates = [item for item in result.files if item.extension == ".mp4"]
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(source, candidates[0].data)
+
+    def test_does_not_guess_file_end_for_size_zero_mdat_during_carving(self):
+        candidate = mp4()
+        mdat = candidate.rfind(b"mdat") - 4
+        source = candidate[:mdat] + b"\x00\x00\x00\x00mdat" + candidate[mdat + 8:]
+        disk = FakeDisk(size=len(source) + 16)
+        disk.data[:len(source)] = source
+        disk.data[len(source):] = b"unrelated-trailing"
+
+        result = RawContentCarver(disk).scan(((0, disk.size),))
+
+        self.assertEqual((), tuple(item for item in result.files if item.extension == ".mp4"))
 
     def test_finds_rtf_across_scan_boundary_and_cfb_office_candidate(self):
         fixtures = (

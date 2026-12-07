@@ -28,14 +28,62 @@ def box(kind, payload):
     return (len(payload) + 8).to_bytes(4, "big") + kind + payload
 
 
-def mp4():
-    ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isom")
-    return ftyp + box(b"mdat", b"media") + box(b"moov", b"metadata")
+def iso_fullbox(kind, payload):
+    return box(kind, b"\x00" * 4 + payload)
+
+
+def mp4(brand=b"isom", *, compatible=b"isom", extended=False,
+       size_zero_mdat=False, include_uuid=False):
+    def make_box(kind, payload):
+        if kind == b"mdat" and size_zero_mdat:
+            return b"\x00\x00\x00\x00" + kind + payload
+        if kind == b"ftyp" and extended:
+            return b"\x00\x00\x00\x01" + kind + (len(payload) + 16).to_bytes(8, "big") + payload
+        return box(kind, payload)
+
+    ftyp = make_box(b"ftyp", brand + b"\x00\x00\x00\x00" + compatible)
+    media = b"media-payload"
+    stsd = iso_fullbox(b"stsd", (1).to_bytes(4, "big") + box(b"avc1", bytes(78)))
+    stts = iso_fullbox(b"stts", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsc = iso_fullbox(b"stsc", (1).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                       + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsz = iso_fullbox(b"stsz", len(media).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    table_parts = (stsd, stts, stsc, stsz)
+    uuid = (b"\x00\x00\x00\x1c" + b"uuid" + bytes(16) + b"test") if include_uuid else b""
+    moov_size_without_offset = 8 + 8 + 8 + 8 + 8 + sum(map(len, table_parts)) + 20
+    # ftyp + moov precede mdat so stco refers to the absolute logical file offset.
+    sample_offset = len(ftyp) + len(uuid) + moov_size_without_offset + 8
+    stco = iso_fullbox(b"stco", (1).to_bytes(4, "big") + sample_offset.to_bytes(4, "big"))
+    stbl = box(b"stbl", b"".join(table_parts) + stco)
+    moov = box(b"moov", box(b"trak", box(b"mdia", box(b"minf", stbl))))
+    return ftyp + uuid + moov + make_box(b"mdat", media)
 
 
 def mov():
-    ftyp = box(b"ftyp", b"isom\x00\x00\x00\x00qt  ")
-    return ftyp + box(b"mdat", b"media") + box(b"moov", b"metadata")
+    return mp4(b"qt  ")
+
+
+def mp4_multiple_mdats(*, use_co64=False):
+    ftyp = box(b"ftyp", b"isom\x00\x00\x00\x00isom")
+    first, second = b"first", b"second"
+    stsd = iso_fullbox(b"stsd", (1).to_bytes(4, "big") + box(b"avc1", bytes(78)))
+    stts = iso_fullbox(b"stts", (1).to_bytes(4, "big") + (2).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsc = iso_fullbox(b"stsc", (1).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                       + (1).to_bytes(4, "big") + (1).to_bytes(4, "big"))
+    stsz = iso_fullbox(b"stsz", (1).to_bytes(4, "big") + (2).to_bytes(4, "big"))
+    tables = stsd + stts + stsc + stsz
+    width = 8 if use_co64 else 4
+    offset_box_size = 8 + 4 + 4 + 2 * width
+    moov_size = 40 + len(tables) + offset_box_size
+    first_offset = len(ftyp) + moov_size + 8
+    second_offset = first_offset + len(first) + 8
+    kind = b"co64" if use_co64 else b"stco"
+    offsets = first_offset.to_bytes(width, "big") + second_offset.to_bytes(width, "big")
+    chunk_offsets = iso_fullbox(kind, (2).to_bytes(4, "big") + offsets)
+    moov = box(b"moov", box(b"trak", box(b"mdia", box(
+        b"minf", box(b"stbl", tables + chunk_offsets),
+    ))))
+    return ftyp + moov + box(b"mdat", first) + box(b"mdat", second)
 
 
 def compound_office(kind="word"):
@@ -200,17 +248,16 @@ class AdditionalFormatValidatorTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.extension, ".mp4")
         self.assertEqual(result.size_bytes, len(candidate))
-        self.assertIn("top-level box bounds", result.validation_scope)
+        self.assertIn("top-level", result.validation_scope)
 
     def test_classifies_quicktime_brand_as_mov(self):
         result = validate_additional_candidate(mov())
 
         self.assertIsNotNone(result)
         self.assertEqual(".mov", result.extension)
-        self.assertIn("QuickTime brand", result.validation_scope)
+        self.assertIn("sample-table bounds", result.validation_scope)
 
-        primary_brand = box(b"ftyp", b"qt  \x00\x00\x00\x00isom")
-        primary_brand += box(b"mdat", b"media") + box(b"moov", b"metadata")
+        primary_brand = mp4(b"qt  ", compatible=b"isom")
         result = validate_additional_candidate(primary_brand)
         self.assertIsNotNone(result)
         self.assertEqual(".mov", result.extension)
@@ -222,6 +269,31 @@ class AdditionalFormatValidatorTests(unittest.TestCase):
         malformed = bytearray(candidate)
         malformed[0:4] = (0xFFFFFFFF).to_bytes(4, "big")
         self.assertIsNone(validate_additional_candidate(bytes(malformed)))
+
+    def test_validates_sample_tables_against_mdat_ranges(self):
+        candidate = mp4()
+        result = validate_additional_candidate(candidate)
+        self.assertIsNotNone(result)
+        self.assertIn("sample-table bounds", result.validation_scope)
+
+        invalid_offset = bytearray(candidate)
+        stco = invalid_offset.index(b"stco")
+        invalid_offset[stco + 12:stco + 16] = (0xFFFFFFF0).to_bytes(4, "big")
+        self.assertIsNone(validate_additional_candidate(invalid_offset))
+
+    def test_validates_multiple_mdats_and_32_or_64_bit_chunk_offsets(self):
+        for candidate in (mp4_multiple_mdats(), mp4_multiple_mdats(use_co64=True)):
+            with self.subTest(length=len(candidate)):
+                self.assertIsNotNone(validate_additional_candidate(candidate))
+
+    def test_supports_extended_headers_uuid_and_final_size_zero_mdat(self):
+        for candidate in (
+            mp4(extended=True),
+            mp4(include_uuid=True),
+            mp4(size_zero_mdat=True),
+        ):
+            with self.subTest(length=len(candidate)):
+                self.assertIsNotNone(validate_additional_candidate(candidate))
 
 
 if __name__ == "__main__":

@@ -37,12 +37,24 @@ def read_iso_bmff(context: CandidateReadContext, offset: int, range_end: int,
             box_size = int.from_bytes(extended_size, "big")
             header_size = 16
         elif size32 == 0:
-            return None, bytes_read, "file_size"
+            # The carver's eligible range is not proof of the original file
+            # boundary, so including its remainder could absorb unrelated data.
+            return None, bytes_read, None
         else:
             box_size = size32
+        box_type = header[4:8]
+        if box_type == b"uuid":
+            if bytes_read + 16 > byte_budget:
+                return None, bytes_read, "candidate_budget"
+            user_type = context.read_bounded(cursor, 16, range_end, byte_budget - bytes_read)
+            if user_type is None:
+                return None, bytes_read, None
+            content.extend(user_type)
+            cursor += 16
+            bytes_read += 16
+            header_size += 16
         if box_size < header_size:
             return None, bytes_read, None
-        box_type = header[4:8]
         if is_first_box:
             if box_type != ISO_BMFF_FILE_TYPE or box_size < 16 or (box_size - 16) % 4 != 0:
                 return None, bytes_read, None

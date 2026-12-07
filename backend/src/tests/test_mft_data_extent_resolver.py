@@ -86,7 +86,7 @@ def make_record(index, sequence, attrs, *, base_reference=0, name="photo.jpg"):
 def make_fragmented_records(
     *, extension_sequence=9, listed_extension_sequence=None,
     extension_vcns=(1, 1), extension_lcn=20, flags=0, extension_flags=None,
-    file_size=8, allocated_size=None,
+    file_size=8, allocated_size=None, name="photo.jpg",
 ):
     base_index, base_sequence = 42, 7
     extension_index = 43
@@ -105,7 +105,7 @@ def make_fragmented_records(
         [resident_attribute(0x20, b"".join(entries), 2),
          nonresident_data_attribute(
              0, 0, 10, file_size, 3, flags, allocated_size,
-         )],
+         )], name=name,
     )
     extension = make_record(
         extension_index,
@@ -158,6 +158,83 @@ class SafeDestination:
 
 
 class MFTDataExtentResolverTests(unittest.TestCase):
+    def test_deleted_fragmented_mp4_recovers_through_ntfs_catalog_and_extractor(self):
+        def box(kind, payload):
+            return struct.pack(">I4s", len(payload) + 8, kind) + payload
+
+        def fullbox(kind, payload):
+            return box(kind, b"\x00" * 4 + payload)
+
+        ftyp = box(b"ftyp", b"isom\x00\x00\x00\x00isom")
+        stsd = fullbox(b"stsd", struct.pack(">I", 1) + box(b"avc1", bytes(78)))
+        stts = fullbox(b"stts", struct.pack(">III", 1, 1, 1))
+        stsc = fullbox(b"stsc", struct.pack(">IIII", 1, 1, 1, 1))
+        media_bytes = 600 - len(ftyp) - 40 - len(stsd) - len(stts) - len(stsc) - 20 - 20 - 8
+        stsz = fullbox(b"stsz", struct.pack(">II", media_bytes, 1))
+        tables = stsd + stts + stsc + stsz
+        moov_size = 40 + len(tables) + 20
+        stco = fullbox(b"stco", struct.pack(">II", 1, len(ftyp) + moov_size + 8))
+        moov = box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", tables + stco)))))
+        expected_content = ftyp + moov + b"\x00\x00\x00\x00mdat" + bytes(media_bytes)
+        self.assertEqual(600, len(expected_content))
+        self.assertEqual(b"ftyp", expected_content[4:8])
+
+        base, extension = make_fragmented_records(
+            file_size=len(expected_content), allocated_size=1024, name="fragmented.mp4",
+        )
+        disk_image = bytearray(40_960)
+        mft_offset = 20_480
+        disk_image[mft_offset:mft_offset + 1024] = mark_record_deleted(serialize_record(base))
+        disk_image[mft_offset + 1024:mft_offset + 2048] = mark_record_deleted(serialize_record(extension))
+        first_run = 4096 + 10 * 512
+        second_run = 4096 + 20 * 512
+        disk_image[first_run:first_run + 512] = expected_content[:512]
+        disk_image[second_run:second_run + 88] = expected_content[512:]
+        volume = NTFSVolume(
+            3, 1, 4096, 32_768, 512, 512, 1024, mft_offset, 2048,
+            ((mft_offset, 2, 42),),
+        )
+        builder = CatalogBuilder(lambda _disk_number: FakeDisk(disk_image))
+        snapshot = builder.build(volume)
+        node = next(iter(snapshot.catalog.nodes.values()))
+        self.assertEqual("deleted", node.candidate.deletion_state)
+        self.assertEqual(((10, 1), (20, 1)), tuple(
+            builder.content_reference_store.resolve(
+                node.candidate.content_reference.reference_id,
+            )[2].record.data_runs
+        ))
+
+        with tempfile.TemporaryDirectory() as output_directory:
+            result = make_recovery_workflow(
+                output_guard=SafeDestination(),
+                content_reader_factory=lambda _source: NTFSContentReferenceReader(
+                    lambda _source: FakeDisk(disk_image), builder.content_reference_store,
+                ),
+            ).extract_selection(snapshot, (node,), output_directory, (".mp4",))
+            recovered = list(Path(output_directory).rglob("*.mp4"))
+            self.assertEqual(1, result.recovered_count)
+            self.assertEqual(1, len(recovered))
+            self.assertEqual(expected_content, recovered[0].read_bytes())
+            self.assertEqual(
+                hashlib.sha256(expected_content).hexdigest(),
+                hashlib.sha256(recovered[0].read_bytes()).hexdigest(),
+            )
+
+        # Corrupt the sample chunk's logical offset in the independent fixture;
+        # structural validation must fail closed and avoid publishing output.
+        stco = expected_content.index(b"stco")
+        disk_image[first_run + stco + 12:first_run + stco + 16] = b"\xff" * 4
+        with tempfile.TemporaryDirectory() as output_directory:
+            result = make_recovery_workflow(
+                output_guard=SafeDestination(),
+                content_reader_factory=lambda _source: NTFSContentReferenceReader(
+                    lambda _source: FakeDisk(disk_image), builder.content_reference_store,
+                ),
+            ).extract_selection(snapshot, (node,), output_directory, (".mp4",))
+            self.assertEqual(0, result.recovered_count)
+            self.assertEqual("invalid_container", result.results[0].status)
+            self.assertEqual([], list(Path(output_directory).rglob("*.mp4")))
+
     def test_resolves_exact_base_and_extension_generations_into_ordered_runs(self):
         base, extension = make_fragmented_records()
 
