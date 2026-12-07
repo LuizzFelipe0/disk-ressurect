@@ -36,6 +36,8 @@ class FormatDefinition:
     additional_scan_hint: str | None = None
     reconstruction_strategies: tuple[str, ...] = ()
     reconstruction_opt_in: bool = False
+    scan_signatures: tuple[bytes, ...] = ()
+    max_candidates: int | None = None
 
 
 FORMAT_DEFINITIONS = (
@@ -83,6 +85,21 @@ FORMAT_DEFINITIONS = (
         additional_scan_hint="iso_bmff",
     ),
     FormatDefinition(
+        family=".mp3", extensions=(".mp3",), scan_signature=b"\xff\xe2",
+        scan_offset=0, reader_id="mp3",
+        extension_signatures=(
+            (".mp3", ((0, b"ID3"), (0, b"\xff\xe2"), (0, b"\xff\xe3"),
+                      (0, b"\xff\xf2"), (0, b"\xff\xf3"), (0, b"\xff\xfa"),
+                      (0, b"\xff\xfb"))),
+        ),
+        header_window=10,
+        scan_signatures=(
+            b"ID3", b"\xff\xe2", b"\xff\xe3", b"\xff\xf2",
+            b"\xff\xf3", b"\xff\xfa", b"\xff\xfb",
+        ),
+        max_candidates=64,
+    ),
+    FormatDefinition(
         family=".rtf", extensions=(".rtf",), scan_signature=RTF_SIGNATURE,
         scan_offset=0, reader_id="structured_additional",
         extension_signatures=((".rtf", ((0, RTF_SIGNATURE),)),),
@@ -114,7 +131,9 @@ EXTENSIONS_BY_FAMILY = MappingProxyType(
     {item.family: item.extensions for item in FORMAT_DEFINITIONS}
 )
 FORMAT_SIGNATURES = tuple(
-    (item.family, item.scan_signature) for item in FORMAT_DEFINITIONS
+    (item.family, signature)
+    for item in FORMAT_DEFINITIONS
+    for signature in (item.scan_signatures or (item.scan_signature,))
 )
 SIGNATURE_OFFSETS = MappingProxyType({
     item.family: item.scan_offset for item in FORMAT_DEFINITIONS if item.scan_offset

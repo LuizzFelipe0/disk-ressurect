@@ -272,6 +272,7 @@ class RawContentCarver:
         )
         for index in scan_range:
             range_start, range_end = merged_ranges[index]
+            signature_skip_until = range_start
             cursor = max(range_start, next_offset) if index == range_index else range_start
             carry = initial_carry if index == range_index else b""
             if cursor >= range_end:
@@ -291,7 +292,7 @@ class RawContentCarver:
 
                 combined = carry + data
                 buffer_start = cursor - len(carry)
-                pos = 0
+                pos = max(0, signature_skip_until - buffer_start)
                 stop_offset = None
                 while True:
                     if len(files) >= self.max_files:
@@ -330,6 +331,15 @@ class RawContentCarver:
                     if candidate_key in seen_offsets:
                         continue
                     seen_offsets.add(candidate_key)
+                    format_definition = format_for_family(family)
+                    if (format_definition is not None
+                            and format_definition.max_candidates is not None
+                            and candidates_by_extension[family]
+                            >= format_definition.max_candidates):
+                        candidate_limits_by_extension[family] = True
+                        candidate_limit_reached = True
+                        stop_offset = candidate_offset
+                        break
                     if candidate_bytes_read >= self.max_candidate_read_bytes:
                         candidate_limit_reached = True
                         stop_offset = candidate_offset
@@ -375,6 +385,9 @@ class RawContentCarver:
                             if extension is None:
                                 continue
                             files.append(CarvedContent(candidate_offset, extension, candidate))
+                            signature_skip_until = max(
+                                signature_skip_until, candidate_offset + len(candidate),
+                            )
                             retained_bytes += len(candidate)
                             pos = max(pos, candidate_offset - buffer_start + len(candidate))
                             if len(files) >= self.max_files:
@@ -504,7 +517,7 @@ class RawContentCarver:
                 candidate_limits_by_extension[family],
                 file_size_limits_by_extension[family],
                 decoded_size_limits_by_extension[family],
-            ) for family, _ in self.FORMAT_SIGNATURES),
+            ) for family in dict.fromkeys(family for family, _ in self.FORMAT_SIGNATURES)),
             self.max_candidate_read_bytes,
             self.max_candidate_read_bytes_per_format,
             self.max_file_bytes,
@@ -619,11 +632,12 @@ class RawContentCarver:
     @classmethod
     def _scan_profile(cls, collect_png_signatures=False, collect_jpeg_signatures=False):
         payload = json.dumps(
-            [(family, signature.hex(), cls.SIGNATURE_OFFSETS.get(family, 0))
+            [(family, signature.hex(), cls.SIGNATURE_OFFSETS.get(family, 0),
+              format_for_family(family).max_candidates)
              for family, signature in cls.FORMAT_SIGNATURES],
             separators=(",", ":"),
         ).encode("ascii")
-        profile = b"raw-carver-structure-v1:" + payload
+        profile = b"raw-carver-structure-v2:" + payload
         if collect_png_signatures:
             profile += b":png-signatures-v2-paged"
         if collect_jpeg_signatures:

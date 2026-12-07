@@ -1,3 +1,4 @@
+import os
 import zlib
 import zipfile
 
@@ -8,6 +9,7 @@ from infrastructure.formats.registry import (
     ZIP_SIGNATURE as REGISTRY_ZIP_SIGNATURE,
     format_for_extension,
 )
+from infrastructure.formats.mp3.validator import parse_frame_header, parse_id3v2_header
 
 
 class FileSignatureValidator:
@@ -26,6 +28,10 @@ class FileSignatureValidator:
 
     @classmethod
     def matches(cls, extension, header):
+        if extension == ".mp3":
+            if header.startswith(b"ID3"):
+                return parse_id3v2_header(header).status == "valid"
+            return parse_frame_header(header).status == "valid"
         signatures = cls.SIGNATURES.get(extension)
         if not signatures:
             return True
@@ -36,6 +42,21 @@ class FileSignatureValidator:
 
     @classmethod
     def validate_container(cls, path, extension, header):
+        if extension == ".mp3":
+            from infrastructure.formats.mp3.validator import validate_mp3_bytes
+
+            try:
+                total_size = os.path.getsize(path)
+                with open(path, "rb") as content:
+                    prefix = content.read(2 * 1024 * 1024)
+            except OSError:
+                return "MP3 candidate could not be read for bounded frame validation"
+            validation = validate_mp3_bytes(
+                prefix, allow_truncated_after_min_frames=total_size > len(prefix),
+            )
+            if validation.status != "valid":
+                return validation.reason or "MP3 candidate has no valid Layer III frame sequence"
+            return ""
         definition = format_for_extension(extension)
         required_member = (
             next((member for item_extension, member in definition.container_members

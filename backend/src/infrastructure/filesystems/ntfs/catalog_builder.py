@@ -62,6 +62,7 @@ class CarvedContentRecord:
     fragment_source_ranges: tuple[tuple[int, int], ...] = ()
     fragment_eligible_ranges: tuple[tuple[int, int], ...] = ()
     fragment_search_id: str = ""
+    historical_integrity_unknown: bool = False
     catalog_content_validation: str = "format_structure_match"
     catalog_content_validation_reason: str = (
         "Contiguous file structure and format markers passed validation"
@@ -416,6 +417,11 @@ class CatalogBuilder:
                             ("validation", provenance.get("validation")),
                         ))),
                     )
+                elif getattr(record, "historical_integrity_unknown", False):
+                    evidence = RecoveryEvidence(
+                        "content_carving", "mpeg_layer_iii_frame_sequence",
+                        (("boundary", "unknown"), ("playability", "not_decoded")),
+                    )
                 else:
                     evidence = RecoveryEvidence(
                         "filesystem_metadata",
@@ -442,7 +448,8 @@ class CatalogBuilder:
                     ),
                     allocation_state=allocation,
                     integrity_state=(
-                        "unknown" if fragment_reconstruction else
+                        "unknown" if (fragment_reconstruction
+                                      or getattr(record, "historical_integrity_unknown", False)) else
                         "validated" if valid and consistent is not False else "partial"
                     ),
                     recoverability=(
@@ -1568,6 +1575,7 @@ class CarvedCandidateCatalog:
                 cluster_allocation_status=candidate_allocation_status or "free",
                 catalog_content_validation=(
                     "fragment_structure_hypothesis" if is_reconstructed
+                    else "mpeg_layer_iii_sequence" if candidate.extension == ".mp3"
                     else "format_structure_match"
                 ),
                 catalog_content_validation_reason=(
@@ -1575,6 +1583,9 @@ class CarvedCandidateCatalog:
                     "or embedded-component hypothesis; "
                     "the original file integrity is unknown"
                     if is_reconstructed else
+                    "A bounded sequence of consistent Layer III frames was found; "
+                    "playability and the historical file boundary are unknown"
+                    if candidate.extension == ".mp3" else
                     "Contiguous format structure passed validation; allocation "
                     "is unknown or may describe current/reused data"
                     if allocation_status is not None else
@@ -1598,6 +1609,7 @@ class CarvedCandidateCatalog:
                     } else ()
                 ),
                 fragment_search_id=str(evidence.get("searchId", "")),
+                historical_integrity_unknown=candidate.extension == ".mp3",
             )
             node = FileNode(record, is_orphaned=True, is_content_carved=True)
             node.is_fragment_reconstructed = is_reconstructed

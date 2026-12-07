@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
+import time
 
 
 ReadAt = Callable[[int, int], bytes]
@@ -20,3 +21,5 @@ class CandidateReadContext:
     chunk_size: int
     max_file_bytes: int
     max_decoded_png_bytes: int
+    monotonic: Callable[[], float] = time.monotonic
+    max_candidate_seconds: float = 2.0

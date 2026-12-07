@@ -6,6 +6,7 @@ from infrastructure.formats.additional import validate_additional_candidate
 
 from .iso_bmff import read_iso_bmff
 from .jpeg import read_jpeg
+from .mp3 import read_mp3
 from .office_zip import read_office_zip
 from .pdf import read_pdf
 from .png import read_png
@@ -15,6 +16,7 @@ from .structured import read_structured_additional
 READERS = MappingProxyType({
     "iso_bmff": read_iso_bmff,
     "jpeg": read_jpeg,
+    "mp3": read_mp3,
     "office_zip": read_office_zip,
     "pdf": read_pdf,
     "png": read_png,
