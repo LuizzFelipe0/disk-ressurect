@@ -43,6 +43,20 @@ def make_handler():
 
 
 class CommandContractTests(unittest.TestCase):
+    def test_feature_validation_errors_keep_the_request_envelope(self):
+        handler = make_handler()
+        for operation, reason in (
+            ("catalog_children", "nodeId must be a non-empty string"),
+            ("list_source_partitions", "A registered raw image source is required"),
+            ("partial_export", "nodeId must be a non-empty string"),
+        ):
+            with self.subTest(operation=operation):
+                events = []
+                handler.handle({"id": "request", "operation": operation, "payload": {}}, events.append)
+                self.assertEqual([{
+                    "id": "request", "type": "error", "errorType": "ValueError", "error": reason,
+                }], events)
+
     def test_command_request_rejects_missing_identity_and_payload_with_wrong_shape(self):
         with self.assertRaisesRegex(ValueError, "Request id"):
             CommandRequestDto.from_message({"operation": "list_disks"})

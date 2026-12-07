@@ -166,9 +166,9 @@ class AdvancedRecoveryControllerTests(unittest.TestCase):
             }, lambda _event: None)
 
     def test_advanced_contract_rejects_unknown_ipc_fields(self):
-        handler = object.__new__(RecoveryCommandHandler)
+        handler = RecoveryCommandHandler(None, None, None, None, None, None)
         with self.assertRaisesRegex(ValueError, "unsupported fields"):
-            handler._expanded_discovery({
+            handler.dispatch("expanded_discovery", {
                 "volumeId": "synthetic-volume", "authorizeUnknownAllocation": True,
                 "oracleHash": "must-not-be-accepted",
             }, lambda _event: None)
