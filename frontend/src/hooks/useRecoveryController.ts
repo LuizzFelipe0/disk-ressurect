@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { recoveryService } from "../services/recoveryService";
-import type { CarvingOptions, ExpandedDiscoveryResult, PartialExportResult, RecoveryResult } from "../types/recovery";
+import type { ExpandedDiscoveryResult, PartialExportResult, RecoveryResult } from "../types/recovery";
+import { useCatalogBuild } from "./useCatalogBuild";
 import { useCatalogSelection } from "./useCatalogSelection";
 import { useCatalogBrowser } from "./useCatalogBrowser";
 import { useRecoveryOperationState } from "./useRecoveryOperationState";
@@ -15,9 +16,9 @@ export function useRecoveryController() {
   } = operation;
   const browser = useCatalogBrowser(setError);
   const {
-    catalog, setCatalog, preview, previewLoading, searchQuery, setSearchQuery,
+    catalog, preview, previewLoading, searchQuery, setSearchQuery,
     searchResult, searchingCatalog, childrenById, parentById, loadingFolderIds,
-    expandedFolderIds, setRootParents, clear: clearBrowser, getGeneration: getCatalogGeneration,
+    expandedFolderIds, clear: clearBrowser, getGeneration: getCatalogGeneration,
     toggleFolder, previewFile,
   } = browser;
   const selection = useCatalogSelection(catalog, childrenById, parentById);
@@ -26,11 +27,7 @@ export function useRecoveryController() {
   const [minimumSizeKb, setMinimumSizeKb] = useState(0);
   const [outputDirectory, setOutputDirectory] = useState("");
   const [recoveryResult, setRecoveryResult] = useState<RecoveryResult | null>(null);
-  const catalogBuildRequest = useRef(0);
   const recoveryCommandInFlight = useRef(false);
-  const activeCatalogOperationId = useRef<string | null>(null);
-  const [catalogBuildActive, setCatalogBuildActive] = useState(false);
-  const [catalogCancellationRequested, setCatalogCancellationRequested] = useState(false);
   const [expandedDiscoveryResult, setExpandedDiscoveryResult] = useState<ExpandedDiscoveryResult | null>(null);
   const [expandedDiscoveryAttempted, setExpandedDiscoveryAttempted] = useState(false);
   const [partialExportResult, setPartialExportResult] = useState<PartialExportResult | null>(null);
@@ -47,6 +44,8 @@ export function useRecoveryController() {
   }, [clearBrowser, selection.clearSelection]);
 
   const source = useRecoverySource(clearCatalog, operation);
+  const { buildCatalog, cancelCatalogBuild, catalogBuildActive, catalogCancellationRequested } =
+    useCatalogBuild(source.selectedVolumeId, browser, operation, clearCatalog, recoveryCommandInFlight);
 
   useEffect(() => {
     void recoveryService.listSupportedFileTypes().then((fileTypes) => {
@@ -56,78 +55,6 @@ export function useRecoveryController() {
       setError(cause instanceof Error ? cause.message : String(cause));
     });
   }, [setError]);
-
-  const buildCatalog = useCallback(async (
-    includeOrphaned = false,
-    carvingOptions?: CarvingOptions,
-    forceFreshValidation = false,
-  ): Promise<boolean> => {
-    if (!source.selectedVolumeId || recoveryCommandInFlight.current) return false;
-    recoveryCommandInFlight.current = true;
-    setBusy(true);
-    const generation = getCatalogGeneration();
-    if (!await ensureAdministrator()) {
-      recoveryCommandInFlight.current = false;
-      setBusy(false);
-      return false;
-    }
-    if (generation !== getCatalogGeneration()) {
-      recoveryCommandInFlight.current = false;
-      setBusy(false);
-      return false;
-    }
-    clearCatalog();
-    const catalogGeneration = getCatalogGeneration();
-    const requestId = ++catalogBuildRequest.current;
-    const operationId = beginOperation();
-    activeCatalogOperationId.current = operationId;
-    setCatalogBuildActive(true);
-    setCatalogCancellationRequested(false);
-    setError("");
-    setProgress(null);
-    setStatus(includeOrphaned
-      ? "Reading MFT metadata and searching for orphaned entries…"
-      : "Reading metadata and building the catalog…");
-    try {
-      const result = includeOrphaned
-        ? await recoveryService.scanCatalog(
-          source.selectedVolumeId, true, carvingOptions, forceFreshValidation, operationId,
-        )
-        : await recoveryService.scanCatalog(source.selectedVolumeId, false, undefined, false, operationId);
-      if (catalogGeneration !== getCatalogGeneration() || requestId !== catalogBuildRequest.current) return false;
-      setCatalog(result);
-      setRootParents(result.roots);
-      setStatus(`Catalog ready: ${result.recordCount.toLocaleString()} MFT records.`);
-      return true;
-    } catch (cause) {
-      if (catalogGeneration === getCatalogGeneration() && requestId === catalogBuildRequest.current) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-        setStatus("Unable to build the catalog.");
-      }
-      return false;
-    } finally {
-      if (requestId === catalogBuildRequest.current) setBusy(false);
-      finishOperation(operationId);
-      activeCatalogOperationId.current = null;
-      setCatalogBuildActive(false);
-      setCatalogCancellationRequested(false);
-      recoveryCommandInFlight.current = false;
-    }
-  }, [source.selectedVolumeId, ensureAdministrator, clearCatalog, beginOperation,
-    finishOperation, getCatalogGeneration, setCatalog, setRootParents, setBusy, setError, setProgress, setStatus]);
-
-  const cancelCatalogBuild = useCallback(async () => {
-    const operationId = activeCatalogOperationId.current;
-    if (!operationId) return false;
-    try {
-      const result = await recoveryService.cancelOperation(operationId);
-      if (result.accepted) setCatalogCancellationRequested(true);
-      return result.accepted;
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      return false;
-    }
-  }, [setError, setStatus]);
 
   const runExpandedDiscovery = useCallback(async (authorizeUnknownAllocation: boolean) => {
     if (!source.selectedVolumeId || !catalog || recoveryCommandInFlight.current

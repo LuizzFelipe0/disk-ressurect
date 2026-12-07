@@ -3,7 +3,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useRecoveryController } from "./useRecoveryController";
 
-const { listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFileTypes, previewFile, recover, expandedDiscovery, onProgress, getBackendStatus, onBackendStatus, getPrivilegeStatus, requestAdministrator } = vi.hoisted(() => ({
+const { cancelOperation, listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFileTypes, previewFile, recover, expandedDiscovery, onProgress, getBackendStatus, onBackendStatus, getPrivilegeStatus, requestAdministrator } = vi.hoisted(() => ({
+  cancelOperation: vi.fn(),
   listDisks: vi.fn(),
   listPartitions: vi.fn(),
   scanCatalog: vi.fn(),
@@ -21,6 +22,7 @@ const { listDisks, listPartitions, scanCatalog, searchCatalog, listSupportedFile
 
 vi.mock("../services/recoveryService", () => ({
   recoveryService: {
+    cancelOperation,
     listDisks,
     listPartitions,
     scanCatalog,
@@ -153,6 +155,30 @@ describe("useRecoveryController backend lifecycle", () => {
       await pendingBuild;
     });
     expect(result.current.catalog?.roots[0].id).toBe("new-root");
+  });
+
+  it("cancels only the active catalog operation and clears its flag on completion", async () => {
+    let finish!: (value: unknown) => void;
+    scanCatalog.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    cancelOperation.mockResolvedValueOnce({ accepted: true });
+    const { result } = renderHook(() => useRecoveryController());
+    await waitFor(() => expect(result.current.backendStatus).toBe("ready"));
+    act(() => result.current.selectVolume("1:4096"));
+    let build!: Promise<boolean>;
+    act(() => { build = result.current.buildCatalog(); });
+    await waitFor(() => expect(result.current.catalogBuildActive).toBe(true));
+    const operationId = scanCatalog.mock.calls[0][4];
+    expect(operationId).toBeTruthy();
+    await act(async () => { expect(await result.current.cancelCatalogBuild()).toBe(true); });
+    expect(cancelOperation).toHaveBeenCalledWith(operationId);
+    expect(result.current.catalogCancellationRequested).toBe(true);
+    await act(async () => {
+      finish({ recordCount: 0, availableExtensions: [], roots: [] });
+      await build;
+    });
+    expect(result.current.catalogCancellationRequested).toBe(false);
+    expect(await result.current.cancelCatalogBuild()).toBe(false);
+    expect(cancelOperation).toHaveBeenCalledTimes(1);
   });
 
   it("does not send duplicate catalog commands while one build is in flight", async () => {

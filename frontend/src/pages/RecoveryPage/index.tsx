@@ -5,7 +5,8 @@ import { useRecoveryController } from "../../hooks/useRecoveryController";
 import { useRecoveryNavigationGuard } from "../../hooks/useRecoveryNavigationGuard";
 import { useLanguagePreference } from "../../hooks/useLanguagePreference";
 import { WorkflowFooter, WorkflowHeader } from "../../components/WorkflowChrome";
-import { WorkflowSteps, type WorkflowStep } from "../../components/WorkflowSteps";
+import { useRecoverySteps } from "./useRecoverySteps";
+import { WorkflowSteps } from "../../components/WorkflowSteps";
 import { RecoveryTree } from "../../components/RecoveryTree";
 import { RecoveryStatusPanel } from "../../components/RecoveryStatusPanel";
 import { StorageStep } from "./steps/StorageStep";
@@ -38,8 +39,9 @@ export const RecoveryPage: React.FC = () => {
   const recovery = useRecoveryController();
   useRecoveryNavigationGuard(recovery.busy);
   const { language, changeLanguage } = useLanguagePreference();
-  const [activeStep, setActiveStep] = React.useState<WorkflowStep>(1);
-  const [catalogStepVisited, setCatalogStepVisited] = React.useState(false);
+  const { activeStep, setActiveStep, catalogStepVisited, highestAvailableStep } = useRecoverySteps(
+    Boolean(recovery.selectedVolumeId), Boolean(recovery.catalog), recovery.selectedIds.size,
+  );
   const [includeOrphaned, setIncludeOrphaned] = React.useState(true);
   const [forceFreshValidation, setForceFreshValidation] = React.useState(true);
   const [scanBudgetGiB, setScanBudgetGiB] = React.useState<CarvingOptions["scanBudgetGiB"]>(64);
@@ -61,9 +63,6 @@ export const RecoveryPage: React.FC = () => {
   const recoveryResultsTriggerRef = React.useRef<HTMLSpanElement>(null);
   const recoveryResultsWereOpen = React.useRef(false);
   const t = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(language, key, values);
-  React.useEffect(() => {
-    if (activeStep === 3) setCatalogStepVisited(true);
-  }, [activeStep]);
   const searchActive = Boolean(recovery.searchQuery.trim());
   const visibleRoots = searchActive && !recovery.searchingCatalog && recovery.searchResult
     ? recovery.searchResult.results
@@ -162,9 +161,6 @@ export const RecoveryPage: React.FC = () => {
     })}</ul>;
   };
 
-  const highestAvailableStep: WorkflowStep = recovery.catalog
-    ? recovery.selectedIds.size ? 4 : 3
-    : recovery.selectedVolumeId ? 2 : 1;
   const workflowLabels: [string, string, string, string, string] = [
     t("home"), t("storageStep"), t("scanStep"), t("catalogStep"), t("recoveryStep"),
   ];
