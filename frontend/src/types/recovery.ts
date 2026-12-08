@@ -1,5 +1,6 @@
 export type {
   CarvingOptions,
+  RecoveryLevel,
   ContentCarvingSummary,
   FragmentReconstructionEvidence,
   PNGFragmentReconstructionSummary,

@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
 import { recoveryService } from "../services/recoveryService";
-import type { CarvingOptions } from "../types/recovery";
+import type { CarvingOptions, RecoveryLevel } from "../types/recovery";
 import type { useCatalogBrowser } from "./useCatalogBrowser";
 import type { useRecoveryOperationState } from "./useRecoveryOperationState";
 
@@ -22,6 +22,7 @@ export function useCatalogBuild(
     includeOrphaned = false,
     carvingOptions?: CarvingOptions,
     forceFreshValidation = false,
+    recoveryLevel?: RecoveryLevel,
   ): Promise<boolean> => {
     if (!selectedVolumeId || recoveryCommandInFlight.current) return false;
     recoveryCommandInFlight.current = true;
@@ -46,11 +47,16 @@ export function useCatalogBuild(
     setCatalogCancellationRequested(false);
     setError("");
     setProgress(null);
-    setStatus(includeOrphaned
+    const searchesAdditional = recoveryLevel ? recoveryLevel !== "basic" : includeOrphaned;
+    setStatus(searchesAdditional
       ? "Reading MFT metadata and searching for orphaned entries…"
       : "Reading metadata and building the catalog…");
     try {
-      const result = includeOrphaned
+      const result = recoveryLevel
+        ? await recoveryService.scanCatalog(
+          selectedVolumeId, false, undefined, true, operationId, recoveryLevel,
+        )
+        : includeOrphaned
         ? await recoveryService.scanCatalog(
           selectedVolumeId, true, carvingOptions, forceFreshValidation, operationId,
         )

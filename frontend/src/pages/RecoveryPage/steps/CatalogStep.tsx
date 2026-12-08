@@ -1,6 +1,6 @@
 import React from "react";
 import { Button, Card, EmptyState, Input } from "belagio-styles-lib";
-import type { CatalogNode } from "../../../types/recovery";
+import type { CatalogNode, RecoveryLevel } from "../../../types/recovery";
 import { RecoveryTree } from "../../../components/RecoveryTree";
 import { ExpandedPhysicalDiscoveryPanel } from "../../../components/ExpandedPhysicalDiscovery";
 import type { WorkflowStep } from "../../../components/WorkflowSteps";
@@ -17,6 +17,7 @@ interface CatalogStepProps extends RecoveryStepProps {
   searchActive: boolean;
   visibleRoots?: CatalogNode[];
   catalogSummary: string;
+  catalogRecoveryLevel: RecoveryLevel | null;
   auditAvailable: boolean;
   onToggleFolder: (node: CatalogNode) => void;
   onPreviewFile: (node: CatalogNode) => void;
@@ -29,6 +30,7 @@ interface CatalogStepProps extends RecoveryStepProps {
 
 export const CatalogStep: React.FC<CatalogStepProps> = ({
   recovery, language, t, visited, activeStep, searchActive, visibleRoots, catalogSummary,
+  catalogRecoveryLevel,
   auditAvailable, onToggleFolder, onPreviewFile, onOpenAudit, auditTriggerRef, onStepChange,
   onRunExpandedDiscovery, onCancelAdvanced,
 }) => {
@@ -87,7 +89,7 @@ export const CatalogStep: React.FC<CatalogStepProps> = ({
         </PreviewBody>
       </Card>
     </PreviewPane></BrowserFrame>
-    {recovery.catalog && <ExpandedPhysicalDiscoveryPanel
+    {recovery.catalog && catalogRecoveryLevel !== "basic" && <ExpandedPhysicalDiscoveryPanel
       language={language}
       result={recovery.expandedDiscoveryResult}
       busy={recovery.busy}

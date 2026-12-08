@@ -14,7 +14,7 @@ import { ScanStep } from "./steps/ScanStep";
 import { CatalogStep } from "./steps/CatalogStep";
 import { RecoveryStep } from "./steps/RecoveryStep";
 import { DiskAuditOverlay } from "../../components/DiskAuditOverlay";
-import type { CarvingOptions, CatalogNode } from "../../types/recovery";
+import type { CatalogNode, RecoveryLevel } from "../../types/recovery";
 import { sanitizeDisplayText } from "../../utils/sanitizeDisplayText";
 import { translate, translateError, translateStatus } from "../../i18n/translations";
 import {
@@ -42,17 +42,8 @@ export const RecoveryPage: React.FC = () => {
   const { activeStep, setActiveStep, catalogStepVisited, highestAvailableStep } = useRecoverySteps(
     Boolean(recovery.selectedVolumeId), Boolean(recovery.catalog), recovery.selectedIds.size,
   );
-  const [includeOrphaned, setIncludeOrphaned] = React.useState(true);
-  const [forceFreshValidation, setForceFreshValidation] = React.useState(true);
-  const [scanBudgetGiB, setScanBudgetGiB] = React.useState<CarvingOptions["scanBudgetGiB"]>(64);
-  const [maxCarvedFiles, setMaxCarvedFiles] = React.useState<CarvingOptions["maxFiles"]>(16384);
-  const [maxCarvedRetainedMiB, setMaxCarvedRetainedMiB] = React.useState<CarvingOptions["maxRetainedMiB"]>(512);
-  const [maxCandidateReadMiBPerFormat, setMaxCandidateReadMiBPerFormat] =
-    React.useState<CarvingOptions["maxCandidateReadMiBPerFormat"]>(1024);
-  const [enablePngFragmentReconstruction, setEnablePngFragmentReconstruction] =
-    React.useState(false);
-  const [enableJpegFragmentReconstruction, setEnableJpegFragmentReconstruction] =
-    React.useState(false);
+  const [recoveryLevel, setRecoveryLevel] = React.useState<RecoveryLevel>("basic");
+  const [catalogRecoveryLevel, setCatalogRecoveryLevel] = React.useState<RecoveryLevel | null>(null);
   const [auditOpen, setAuditOpen] = React.useState(false);
   const [recoveryResultsOpen, setRecoveryResultsOpen] = React.useState(false);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -165,15 +156,11 @@ export const RecoveryPage: React.FC = () => {
     t("home"), t("storageStep"), t("scanStep"), t("catalogStep"), t("recoveryStep"),
   ];
   const runCatalogBuild = async () => {
-    const built = await recovery.buildCatalog(includeOrphaned, {
-      scanBudgetGiB,
-      maxFiles: maxCarvedFiles,
-      maxRetainedMiB: maxCarvedRetainedMiB,
-      maxCandidateReadMiBPerFormat,
-      enablePngFragmentReconstruction,
-      enableJpegFragmentReconstruction,
-    }, forceFreshValidation);
-    if (built) setActiveStep(3);
+    const built = await recovery.buildCatalog(false, undefined, true, recoveryLevel);
+    if (built) {
+      setCatalogRecoveryLevel(recoveryLevel);
+      setActiveStep(3);
+    }
   };
 
   return (
@@ -195,22 +182,12 @@ export const RecoveryPage: React.FC = () => {
         onContinue={() => setActiveStep(2)} />}
 
       {activeStep === 2 && <ScanStep recovery={recovery} language={language} t={t}
-        includeOrphaned={includeOrphaned} setIncludeOrphaned={setIncludeOrphaned}
-        forceFreshValidation={forceFreshValidation} setForceFreshValidation={setForceFreshValidation}
-        scanBudgetGiB={scanBudgetGiB} setScanBudgetGiB={setScanBudgetGiB}
-        maxCarvedFiles={maxCarvedFiles} setMaxCarvedFiles={setMaxCarvedFiles}
-        maxCarvedRetainedMiB={maxCarvedRetainedMiB} setMaxCarvedRetainedMiB={setMaxCarvedRetainedMiB}
-        maxCandidateReadMiBPerFormat={maxCandidateReadMiBPerFormat}
-        setMaxCandidateReadMiBPerFormat={setMaxCandidateReadMiBPerFormat}
-        enablePngFragmentReconstruction={enablePngFragmentReconstruction}
-        setEnablePngFragmentReconstruction={setEnablePngFragmentReconstruction}
-        enableJpegFragmentReconstruction={enableJpegFragmentReconstruction}
-        setEnableJpegFragmentReconstruction={setEnableJpegFragmentReconstruction}
+        recoveryLevel={recoveryLevel} setRecoveryLevel={setRecoveryLevel}
         onBack={() => setActiveStep(1)} onStart={() => void runCatalogBuild()} />}
 
       <CatalogStep recovery={recovery} language={language} t={t} visited={catalogStepVisited}
         activeStep={activeStep} searchActive={searchActive} visibleRoots={visibleRoots}
-        catalogSummary={catalogSummary}
+        catalogSummary={catalogSummary} catalogRecoveryLevel={catalogRecoveryLevel}
         auditAvailable={Boolean(validation || contentCarving || lowConfidenceCarving
           || recycleBinRecovery || usnJournalEvidence || ntfsLogFileEvidence)}
         auditTriggerRef={auditTriggerRef}
@@ -250,6 +227,7 @@ export const RecoveryPage: React.FC = () => {
             <FilterPanelHeading><h2 id="filter-panel-title">{t("openFilters")}</h2>
               <Button className="brand-button--ghost" variant="ghost" size="md" onClick={() => setFiltersOpen(false)}>{t("closeDetails")}</Button>
             </FilterPanelHeading>
+            <p>{t("fileTypeFilterScope")}</p>
             <FilterSection>
               <DropdownCheckbox label={t("fileTypes")} placeholder={t("allFileTypes")}
                 options={recovery.availableExtensions.map((extension) => ({ value: extension, label: extension }))}

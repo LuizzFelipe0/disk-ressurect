@@ -8,6 +8,7 @@ import type {
   DiskInfo,
   PrivilegeStatus,
   RecoveryOptions,
+  RecoveryLevel,
   RecoveryResult,
   ExpandedDiscoveryResult,
   PartialExportResult,
@@ -27,9 +28,9 @@ export const recoveryService = {
     getApi().listPartitions(diskNumber, deepScan, resume, operationId),
   scanCatalog: (
     volumeId: string, includeOrphaned = false, carvingOptions?: CarvingOptions,
-    forceFreshValidation = false, operationId?: string,
+    forceFreshValidation = false, operationId?: string, recoveryLevel?: RecoveryLevel,
   ): Promise<CatalogInfo> => getApi().scanCatalog(
-    volumeId, includeOrphaned, carvingOptions, forceFreshValidation, operationId,
+    volumeId, includeOrphaned, carvingOptions, forceFreshValidation, operationId, recoveryLevel,
   ),
   expandedDiscovery: (volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult> =>
     getApi().expandedDiscovery(volumeId, authorizeUnknownAllocation, operationId),

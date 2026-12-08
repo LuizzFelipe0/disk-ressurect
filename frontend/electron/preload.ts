@@ -5,12 +5,14 @@ const api: DesktopApi = {
   listDisks: () => ipcRenderer.invoke("recovery:list-disks"),
   listPartitions: (diskNumber, deepScan, resume = false, operationId) =>
     ipcRenderer.invoke("recovery:list-partitions", { diskNumber, deepScan, resume, operationId }),
-  scanCatalog: (volumeId, includeOrphaned = false, carvingOptions, forceFreshValidation = false, operationId) => ipcRenderer.invoke(
-    "recovery:scan-catalog", {
-      volumeId, includeOrphaned, forceFreshValidation,
-      ...(operationId ? { operationId } : {}),
-      ...(carvingOptions ? { carvingOptions } : {}),
-    },
+  scanCatalog: (volumeId, includeOrphaned = false, carvingOptions, forceFreshValidation = false, operationId, recoveryLevel) => ipcRenderer.invoke(
+    "recovery:scan-catalog", recoveryLevel
+      ? { volumeId, recoveryLevel, ...(operationId ? { operationId } : {}) }
+      : {
+        volumeId, includeOrphaned, forceFreshValidation,
+        ...(operationId ? { operationId } : {}),
+        ...(carvingOptions ? { carvingOptions } : {}),
+      },
   ),
   expandedDiscovery: (volumeId, authorizeUnknownAllocation, operationId) => ipcRenderer.invoke(
     "recovery:expanded-discovery", { volumeId, authorizeUnknownAllocation, operationId },

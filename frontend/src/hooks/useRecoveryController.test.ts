@@ -281,6 +281,21 @@ describe("useRecoveryController backend lifecycle", () => {
     expect(scanCatalog).toHaveBeenCalledWith("1:4096", true, undefined, true, expect.any(String));
   });
 
+  it("sends the selected recovery level without client-defined capability flags", async () => {
+    scanCatalog.mockResolvedValue({ recordCount: 1, availableExtensions: [], roots: [] });
+    const { result } = renderHook(() => useRecoveryController());
+    await waitFor(() => expect(result.current.backendStatus).toBe("ready"));
+    act(() => result.current.selectVolume("1:4096"));
+
+    await act(async () => {
+      await result.current.buildCatalog(false, undefined, true, "advanced");
+    });
+
+    expect(scanCatalog).toHaveBeenCalledWith(
+      "1:4096", false, undefined, true, expect.any(String), "advanced",
+    );
+  });
+
   it("loads a preview for the chosen file and clears it when the source changes", async () => {
     const file = { id: "n0", name: "photo.jpg", path: "photo.jpg", isDirectory: false, sizeBytes: 8, hasChildren: false };
     previewFile.mockResolvedValue({ available: true, name: "photo.jpg", mimeType: "image/jpeg", kind: "image", sizeBytes: 8, dataBase64: "AA==" });

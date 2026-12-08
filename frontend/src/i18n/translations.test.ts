@@ -36,6 +36,7 @@ describe("application translations", () => {
       if (language !== "en-US") expect(translate(language, "recoverSelected")).not.toBe("Recover selected");
       expect(translate(language, "sourceDisk")).toBeTruthy();
       expect(translate(language, "openFilters")).toBeTruthy();
+      expect(translate(language, "fileTypeFilterScope")).toMatch(/scan|varredura|análisis|analyse|扫描|扫描工作量/i);
       expect(translate(language, "includeOrphaned")).toBeTruthy();
       expect(translate(language, "carvingScanBudget")).toBeTruthy();
       expect(translate(language, "carvingMaxFiles")).toBeTruthy();
@@ -57,6 +58,16 @@ describe("application translations", () => {
       }
       expect(translate(language, "orphanScanWarning")).toBeTruthy();
       expect(translate(language, "orphanScanWarning")).toMatch(/64 GiB|64 Gio/);
+      expect(translateStatus("Reconstructing PNG IDAT candidates within the configured search scope…", language))
+        .toBe(translate(language, "statusPngIdatReconstruction"));
+      expect(translateStatus("Reconstructing PNG payload candidates within the configured search scope…", language))
+        .toBe(translate(language, "statusPngPayloadReconstruction"));
+      expect(translateStatus("Evaluating bounded JPEG reconstruction and referenced EXIF thumbnails…", language))
+        .toBe(translate(language, "statusJpegReconstruction"));
+      expect(translateStatus("Checking referenced EXIF thumbnail components…", language))
+        .toBe(translate(language, "statusJpegExifThumbnails"));
+      expect(translateStatus("Finalizing the catalog and recovery evidence…", language))
+        .toBe(translate(language, "statusCatalogFinalizing"));
       expect(translate(language, "orphanRecordAllocationSummary", {
         free: 9910, allocated: 0, mixed: 2, unknown: 921,
       })).toContain("9910");
@@ -85,6 +96,18 @@ describe("application translations", () => {
       expect(translate(language, "expandedDiscoveryCompleted")).toBeTruthy();
       expect(translate(language, "partialExportCompleted")).toBeTruthy();
       expect(translate(language, "trustedRangeIncomplete", { reason: "range_collection_truncated" })).toContain("range_collection_truncated");
+    }
+  });
+
+  it("localizes all recovery levels in every supported language", () => {
+    const languages = ["pt-BR", "en-US", "es-ES", "fr-FR", "zh-CN"] as const;
+    const keys = [
+      "recoveryLevelLabel", "recoveryLevelBasic", "recoveryLevelBasicDescription",
+      "recoveryLevelIntermediate", "recoveryLevelIntermediateDescription",
+      "recoveryLevelAdvanced", "recoveryLevelAdvancedDescription",
+    ] as const;
+    for (const language of languages) {
+      for (const key of keys) expect(translate(language, key)).toBeTruthy();
     }
   });
 

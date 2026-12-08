@@ -157,29 +157,35 @@ export const FormControl = styled.div`
 
 export const FormControlCaption = styled.span``;
 
-export const OrphanScanControls = styled.div`
-  margin-top: 12px;
-  color: ${brandColors.textSecondary};
-  font-size: 12px;
-  label { display: flex; align-items: center; gap: 8px; font-weight: 650; }
-  input { accent-color: ${brandColors.revive}; }
-  p { margin: 4px 0 0 24px; color: ${brandColors.textTertiary}; font-size: 11px; }
+export const RecoveryLevelOptions = styled.fieldset`
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+  legend { margin-bottom: 8px; color: ${brandColors.ink}; font-size: 13px; font-weight: 700; }
+  @media (max-width: 720px) { grid-template-columns: 1fr; }
 `;
 
-export const ScanOption = styled.div`
+export const RecoveryLevelOption = styled.label<{ $selected: boolean }>`
   display: flex;
-  align-items: center;
-  gap: 8px;
-`;
-
-export const CarvingBudgetControls = styled.div`
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 12px;
-  margin: 10px 0 0 24px;
-  > div { flex: 0 1 220px; min-width: 190px; }
-  > div > div { width: 100%; }
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 13px;
+  border: 1px solid ${({ $selected }) => $selected ? brandColors.revive : brandColors.border};
+  border-radius: 5px;
+  background: ${({ $selected }) => $selected ? "#f8fce9" : "#fff"};
+  color: ${brandColors.ink};
+  cursor: pointer;
+  &:focus-within { outline: 2px solid ${brandColors.revive}; outline-offset: 2px; }
+  input { flex: 0 0 auto; margin-top: 2px; accent-color: ${brandColors.revive}; }
+  strong, span { display: block; }
+  strong { font-size: 12px; }
+  span { margin-top: 5px; color: ${brandColors.textSecondary}; font-size: 11px; font-weight: 400; line-height: 1.45; }
+  &:has(input:disabled) { opacity: .6; cursor: not-allowed; }
 `;
 
 export const DestinationRow = styled.div`

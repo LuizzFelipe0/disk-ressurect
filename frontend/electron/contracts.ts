@@ -28,6 +28,8 @@ export interface CarvingOptions {
   enableJpegFragmentReconstruction?: boolean;
 }
 
+export type RecoveryLevel = "basic" | "intermediate" | "advanced";
+
 export interface ExpandedDiscoveryResult {
   status: "complete" | "stopped";
   stopReason: string;
@@ -404,6 +406,7 @@ export interface DesktopApi {
     volumeId: string, includeOrphaned?: boolean, carvingOptions?: CarvingOptions,
     forceFreshValidation?: boolean,
     operationId?: string,
+    recoveryLevel?: RecoveryLevel,
   ): Promise<CatalogInfo>;
   expandedDiscovery(volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult>;
   exportPartial(nodeId: string, outputDirectory: string, operationId?: string): Promise<PartialExportResult>;

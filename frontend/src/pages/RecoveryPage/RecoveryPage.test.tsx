@@ -529,52 +529,17 @@ describe("RecoveryPage audit details", () => {
     }
   });
 
-  it("defaults to the maximum recovery budgets and lets users adjust them", () => {
+  it("defaults to the basic level and sends the selected recovery profile", () => {
     renderRecoveryPage();
     goToScan();
 
-    const scanBudget = screen.getByRole("combobox", { name: "Orçamento de busca em espaço livre" });
-    const maxFiles = screen.getByRole("combobox", { name: "Máximo de candidatos encontrados" });
-    const candidateReadBudget = screen.getByRole("combobox", { name: "Leitura de candidatos por formato" });
-    const retainedBudget = screen.getByRole("combobox", { name: "Memória máxima para candidatos" });
-    const forceFresh = screen.getByRole("checkbox", {
-      name: "Forçar nova auditoria completa do disco",
-    });
-    expect((screen.getByLabelText("Procurar arquivos excluídos que não aparecem na lista") as HTMLInputElement).checked).toBe(true);
-    expect((forceFresh as HTMLInputElement).checked).toBe(true);
-    expect((scanBudget as HTMLSelectElement).value).toBe("64");
-    expect((maxFiles as HTMLSelectElement).value).toBe("16384");
-    expect((candidateReadBudget as HTMLSelectElement).value).toBe("1024");
-    expect((retainedBudget as HTMLSelectElement).value).toBe("512");
+    expect((screen.getByRole("radio", { name: /Básico/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole("radio", { name: /Intermediário/ })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /Avançado/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
     fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
 
-    expect(recovery.buildCatalog).toHaveBeenCalledWith(true, {
-      scanBudgetGiB: 64, maxFiles: 16384, maxRetainedMiB: 512,
-      maxCandidateReadMiBPerFormat: 1024, enablePngFragmentReconstruction: false,
-      enableJpegFragmentReconstruction: false,
-    }, true);
-  });
-
-  it("sends the opt-in PNG reconstruction setting through the scan request", () => {
-    recovery.buildCatalog = vi.fn();
-    renderRecoveryPage();
-    goToScan();
-    fireEvent.click(screen.getByRole("checkbox", { name: /Reconstruir PNGs/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
-    expect(recovery.buildCatalog).toHaveBeenCalledWith(true, expect.objectContaining({
-      enablePngFragmentReconstruction: true,
-    }), true);
-  });
-
-  it("sends the opt-in JPEG reconstruction setting through the scan request", () => {
-    recovery.buildCatalog = vi.fn();
-    renderRecoveryPage();
-    goToScan();
-    fireEvent.click(screen.getByRole("checkbox", { name: /reconstrução.*JPEG/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
-    expect(recovery.buildCatalog).toHaveBeenCalledWith(true, expect.objectContaining({
-      enableJpegFragmentReconstruction: true,
-    }), true);
+    expect(recovery.buildCatalog).toHaveBeenCalledWith(false, undefined, true, "advanced");
   });
 
   it("shows JPEG ambiguity, resource counts and integrity limits from the backend summary", () => {
