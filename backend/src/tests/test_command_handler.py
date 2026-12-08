@@ -95,7 +95,8 @@ class FakeCatalogService:
               precomputed_orphans=None, precomputed_carving_ranges=None,
               carving_ranges_truncated=False, precomputed_uncertain_carving_ranges=None,
               uncertain_carving_ranges_truncated=None, carving_options=None,
-              carving_checkpoint=None, carving_checkpoint_callback=None):
+              carving_checkpoint=None, carving_checkpoint_callback=None,
+              cancellation_requested=None):
         self.include_orphaned = include_orphaned
         self.carving_options = carving_options
         self.carving_checkpoint = carving_checkpoint
@@ -302,6 +303,38 @@ class RecoveryCommandHandlerTests(unittest.TestCase):
             event.get("payload", {}).get("message") == "Reading MFT metadata and searching for orphaned entries…"
             for event in events
         ))
+
+    def test_recovery_level_dispatch_controls_existing_catalog_capabilities(self):
+        for level, expects_optional_scan, expects_reconstruction in (
+            ("basic", False, False),
+            ("intermediate", True, False),
+            ("advanced", True, True),
+        ):
+            with self.subTest(level=level):
+                handler = make_handler()
+                handler.session.volumes["1:4096"] = make_volume()
+                events = []
+                handler.dispatch("scan_catalog", {
+                    "volumeId": "1:4096", "recoveryLevel": level,
+                }, events.append)
+
+                self.assertEqual(handler.catalog_builder.include_orphaned, expects_optional_scan)
+                if expects_optional_scan:
+                    options = handler.catalog_builder.carving_options
+                    self.assertEqual(
+                        options.enable_png_fragment_reconstruction,
+                        expects_reconstruction,
+                    )
+                    self.assertEqual(
+                        options.enable_jpeg_fragment_reconstruction,
+                        expects_reconstruction,
+                    )
+                if level == "advanced":
+                    self.assertTrue(any(
+                        event.get("payload", {}).get("message")
+                        == "Finalizing the catalog and recovery evidence…"
+                        for event in events
+                    ))
 
     def test_orphan_scan_runs_full_disk_validation_and_returns_its_summary(self):
         order = []

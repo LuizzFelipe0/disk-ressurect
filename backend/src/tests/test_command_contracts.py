@@ -96,6 +96,47 @@ class CommandContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "forceFreshValidation must be a boolean"):
             VolumeSelectionRequestDto.from_payload({"volumeId": "0:4096", "forceFreshValidation": "yes"})
 
+    def test_recovery_levels_are_validated_without_changing_legacy_request_behavior(self):
+        basic = VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096", "recoveryLevel": "basic",
+        })
+        intermediate = VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096", "recoveryLevel": "intermediate",
+        })
+        advanced = VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096", "recoveryLevel": "advanced",
+        })
+
+        self.assertEqual(basic.recovery_level, "basic")
+        self.assertEqual(intermediate.recovery_level, "intermediate")
+        self.assertEqual(advanced.recovery_level, "advanced")
+        self.assertTrue(VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096",
+        }).include_orphaned)
+        self.assertEqual(
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "includeOrphaned": False,
+            }).carving_options,
+            CarvingOptionsDto(64, 16384, 512, 1024),
+        )
+        self.assertIsNone(VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096",
+        }).recovery_level)
+
+        with self.assertRaisesRegex(ValueError, "recoveryLevel must be"):
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "recoveryLevel": "experimental",
+            })
+        with self.assertRaisesRegex(ValueError, "recoveryLevel must be"):
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "recoveryLevel": None,
+            })
+        with self.assertRaisesRegex(ValueError, "legacy scan options cannot be combined"):
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "recoveryLevel": "basic",
+                "carvingOptions": {"enablePngFragmentReconstruction": True},
+            })
+
     def test_catalog_request_validates_bounded_carving_options(self):
         request = VolumeSelectionRequestDto.from_payload({
             "volumeId": "0:4096", "includeOrphaned": True,

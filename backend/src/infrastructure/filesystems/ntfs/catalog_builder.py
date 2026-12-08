@@ -749,12 +749,16 @@ class CatalogBuilder:
         reconstruction_summary = None
         payload_reconstruction_summary = None
         if reconstruction_enabled:
+            if phase_callback is not None:
+                phase_callback("png_fragment_reconstruction", 0, 0)
             updated_png_recovery_progress, reconstruction_summary = reconstruct_png_window(
                 disk, candidate_catalog, carving, ranges, ranges_truncated=ranges_truncated,
                 volume_start=volume_start, volume_end=volume_end, cluster_size=cluster_size,
                 progress=updated_png_recovery_progress,
                 retained_png_fragment_candidates=retained_png_fragment_candidates,
             )
+            if phase_callback is not None:
+                phase_callback("png_payload_reconstruction", 0, 0)
             payload_reconstruction_summary = reconstruct_png_payload_fragments(
                 disk, candidate_catalog, signature_offsets, ranges,
                 volume_start=volume_start, volume_end=volume_end,
@@ -772,6 +776,8 @@ class CatalogBuilder:
             )
         jpeg_reconstruction_summary = None
         if jpeg_reconstruction_enabled:
+            if phase_callback is not None:
+                phase_callback("jpeg_reconstruction", 0, 0)
             from infrastructure.filesystems.ntfs.catalog_jpeg import (
                 JpegCatalogLimits, reconstruct_jpeg_candidates,
             )
@@ -800,6 +806,7 @@ class CatalogBuilder:
                 operation_budget=jpeg_operation_budget_usage,
                 cancelled=cancellation_requested,
                 range_page_progress=range_page_progress,
+                phase_callback=phase_callback,
             )
         budget_gib = options.scan_budget_gib if options is not None else 1
         retained_budget_mib = (

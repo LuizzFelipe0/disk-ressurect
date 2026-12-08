@@ -103,10 +103,12 @@ def _collect_inputs(usage, ranges, carving, catalog_limits):
 
 
 def _recover_thumbnails(
-    jpeg_source, carving, eligible_ranges, candidate_catalog, usage, catalog_limits, cancelled,
+    jpeg_source, carving, eligible_ranges, candidate_catalog, usage, catalog_limits,
+    cancelled, phase_callback=None,
 ):
     accepted_thumbnails = []
     thumbnail_results = []
+    phase_reported = False
     for item in carving.files:
         if item.extension.casefold() not in {".jpg", ".jpeg"}:
             continue
@@ -118,6 +120,9 @@ def _recover_thumbnails(
         if not any(low <= item.offset and item.offset + item.size_bytes <= high
                    for low, high in eligible_ranges):
             continue
+        if not phase_reported and phase_callback is not None:
+            phase_callback("jpeg_exif_thumbnails", 0, 0)
+            phase_reported = True
         remaining_bytes = catalog_limits.source_bytes - usage["jpegSourceBytes"]
         remaining_ops = catalog_limits.read_operations - usage["jpegReadOperations"]
         remaining_time = catalog_limits.seconds - usage["jpegElapsedSeconds"]
@@ -397,7 +402,7 @@ def reconstruct_jpeg_candidates(
     disk, candidate_catalog, carving, ranges, *, catalog_limits: JpegCatalogLimits,
     source_resolver, ranges_truncated,
     volume_start, volume_end, cluster_size, source, volume, source_id,
-    operation_budget, cancelled, range_page_progress,
+    operation_budget, cancelled, range_page_progress, phase_callback=None,
 ):
     """Run one aggregate-bounded advanced JPEG operation on trusted free ranges."""
     scope_pending, scope_complete = _scope(carving, ranges, ranges_truncated, range_page_progress or {})
@@ -509,7 +514,8 @@ def reconstruct_jpeg_candidates(
 
     started = time.monotonic()
     thumbnail_results = _recover_thumbnails(
-        jpeg_source, carving, eligible_ranges, candidate_catalog, usage, catalog_limits, cancelled,
+        jpeg_source, carving, eligible_ranges, candidate_catalog, usage,
+        catalog_limits, cancelled, phase_callback,
     )
     search_outcomes, fragment_candidates = _recover_fragments(
         jpeg_source, signature_offsets, eligible_ranges, candidate_catalog, usage, catalog_limits,

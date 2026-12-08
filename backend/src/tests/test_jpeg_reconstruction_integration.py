@@ -25,7 +25,8 @@ from infrastructure.carving.content_carver import RawContentCarver
 from infrastructure.filesystems.ntfs.catalog_builder import CatalogBuilder
 from infrastructure.filesystems.ntfs.readers.content_reference_reader import NTFSContentReferenceReader
 from infrastructure.recovery.extractor import Extractor
-from modules.catalog.dto import CarvingOptionsDto
+from application.workflows.catalog_scan import CatalogScanWorkflow
+from modules.catalog.dto import CarvingOptionsDto, VolumeSelectionRequestDto
 from modules.disk.entities import NTFSVolume
 
 
@@ -60,7 +61,8 @@ def _progressive_jpeg() -> bytes:
 
 
 def _catalog(data: bytes, *, enabled: bool, changed_identity: bool = False,
-             builder_type=CatalogBuilder, cancelled=None, operation_budget=None):
+             builder_type=CatalogBuilder, cancelled=None, operation_budget=None,
+             recovery_level=None, phase_events=None):
     builder_disks = []
 
     def disk_factory(_disk_number):
@@ -70,13 +72,32 @@ def _catalog(data: bytes, *, enabled: bool, changed_identity: bool = False,
 
     volume = NTFSVolume(7, 1, 0, len(data), 512, CLUSTER, 1024, 0, 0, ())
     builder = builder_type(disk_factory)
+    profile = None
+    if recovery_level is not None:
+        profile = VolumeSelectionRequestDto.from_payload({
+            "volumeId": "synthetic-volume", "recoveryLevel": recovery_level,
+        })
+        include_orphaned, force_fresh_validation, carving_options = (
+            CatalogScanWorkflow._resolve_recovery_level(
+                profile.recovery_level, profile.include_orphaned,
+                profile.force_fresh_validation, profile.carving_options,
+            )
+        )
+    else:
+        include_orphaned = True
+        force_fresh_validation = True
+        carving_options = CarvingOptionsDto(
+            enable_jpeg_fragment_reconstruction=enabled,
+        )
     snapshot = builder.build(
         volume,
-        include_orphaned=True,
+        include_orphaned=include_orphaned,
         precomputed_orphans={},
-        precomputed_carving_ranges=((0, len(data)),),
-        carving_options=CarvingOptionsDto(
-            enable_jpeg_fragment_reconstruction=enabled,
+        precomputed_carving_ranges=((0, len(data)),) if include_orphaned else None,
+        carving_options=carving_options,
+        phase_callback=(
+            (lambda phase, completed, total: phase_events.append((phase, completed, total)))
+            if phase_events is not None else None
         ),
         cancellation_requested=cancelled,
         jpeg_operation_budget_usage=operation_budget,
@@ -93,7 +114,31 @@ class JPEGReconstructionIntegrationTests(unittest.TestCase):
         self.assertFalse(any(item.data == original for item in contiguous.files))
         self.assertEqual(1, len(contiguous.files))
 
-        builder, snapshot, _volume, opened = _catalog(fragmented, enabled=True)
+        _basic_builder, basic_snapshot, _basic_volume, _basic_opened = _catalog(
+            fragmented, enabled=False, recovery_level="basic",
+        )
+        _intermediate_builder, intermediate_snapshot, _intermediate_volume, _intermediate_opened = _catalog(
+            fragmented, enabled=False, recovery_level="intermediate",
+        )
+        self.assertIsNone(basic_snapshot.content_carving_summary)
+        self.assertNotIn(
+            "jpegFragmentReconstruction",
+            intermediate_snapshot.content_carving_summary or {},
+        )
+        self.assertFalse(any(
+            node.candidate is not None
+            and "fragment_reconstruction" in node.candidate.discovery_methods
+            for node in intermediate_snapshot.catalog.nodes.values()
+        ))
+
+        advanced_phases = []
+        builder, snapshot, _volume, opened = _catalog(
+            fragmented, enabled=False, recovery_level="advanced", phase_events=advanced_phases,
+        )
+        self.assertLess(
+            next(i for i, event in enumerate(advanced_phases) if event[0] == "content_carving"),
+            next(i for i, event in enumerate(advanced_phases) if event[0] == "jpeg_reconstruction"),
+        )
         candidates = [
             node for node in snapshot.catalog.nodes.values()
             if node.candidate is not None

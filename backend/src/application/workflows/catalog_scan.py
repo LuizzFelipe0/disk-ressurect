@@ -9,6 +9,7 @@ from application.workflows.catalog_continuation import (
     charge_page, continuation_stop, initial_budget, range_collection_byte_cap_stalled,
 )
 from application.workflows.catalog_page import PageEvidence, page_cursor
+from modules.catalog.dto import CarvingOptionsDto, RECOVERY_LEVELS, RecoveryLevel
 from modules.catalog.entities import RecoveryCatalogSnapshot
 
 
@@ -41,6 +42,7 @@ class CatalogScanWorkflow:
         include_orphaned,
         force_fresh_validation,
         carving_options,
+        recovery_level: RecoveryLevel | None = None,
         progress_callback,
         validation_progress_callback,
         phase_callback,
@@ -49,6 +51,9 @@ class CatalogScanWorkflow:
         source_identity_validator=None,
     ) -> CatalogScanOutcome:
         """Run a bounded number of compatible session pages in one catalog request."""
+        include_orphaned, force_fresh_validation, carving_options = self._resolve_recovery_level(
+            recovery_level, include_orphaned, force_fresh_validation, carving_options,
+        )
         if (not include_orphaned or self.session is None or not session_source_id):
             return self._run_page(
                 volume,
@@ -141,6 +146,23 @@ class CatalogScanWorkflow:
             owner_key, latest.snapshot, final_snapshot,
         )
         return CatalogScanOutcome(final_snapshot, latest.validation_summary)
+
+    @staticmethod
+    def _resolve_recovery_level(recovery_level, include_orphaned, force_fresh_validation,
+                                carving_options):
+        """Map a typed UI profile to the existing catalog workflow capabilities."""
+        if recovery_level is None:
+            return include_orphaned, force_fresh_validation, carving_options
+        if recovery_level not in RECOVERY_LEVELS:
+            raise ValueError("Unsupported recovery level")
+        if recovery_level == "basic":
+            return False, False, CarvingOptionsDto()
+        if recovery_level == "intermediate":
+            return True, True, CarvingOptionsDto()
+        return True, True, CarvingOptionsDto(
+            enable_png_fragment_reconstruction=True,
+            enable_jpeg_fragment_reconstruction=True,
+        )
 
     def _run_page(
         self,
@@ -447,6 +469,9 @@ class CatalogScanWorkflow:
                         carving_checkpoint_callback,
                     )
                 raise
+
+            if phase_callback is not None:
+                phase_callback("catalog_finalizing", 0, 0)
 
             if session_cataloging:
                 try:

@@ -148,7 +148,7 @@ class CatalogScanWorkflowTests(unittest.TestCase):
         self.assertEqual(1024**3, self.discovery.validation_kwargs["content_carving_range_budget_bytes"])
         self.assertEqual("audit progress", progress_events[0][2])
         self.assertEqual("catalog-progress", progress_events[1])
-        self.assertEqual([("linking", 2, 3)], phase_events)
+        self.assertEqual([("linking", 2, 3), ("catalog_finalizing", 0, 0)], phase_events)
         self.assertIs(snapshot, result.snapshot)
         self.assertEqual("complete", result.validation_summary["coverageStatus"])
         self.assertEqual(10, self.discovery.saved_checkpoint.bytes_scanned)

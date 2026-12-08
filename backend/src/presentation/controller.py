@@ -186,6 +186,7 @@ class RecoveryCommandHandler:
             include_orphaned=request.include_orphaned,
             force_fresh_validation=request.force_fresh_validation,
             carving_options=request.carving_options,
+            recovery_level=request.recovery_level,
             progress_callback=progress_callback,
             validation_progress_callback=self._validation_progress(emit),
             phase_callback=self._catalog_phase_progress(emit),
@@ -246,6 +247,11 @@ class RecoveryCommandHandler:
             "content_carving": "Searching trusted free space for validated file candidates…",
             "content_carving_unobserved": "Searching ranges with unobserved allocation bitmap for file candidates…",
             "content_carving_reused": "Searching possibly reused data ranges for file candidates…",
+            "png_fragment_reconstruction": "Reconstructing PNG IDAT candidates within the configured search scope…",
+            "png_payload_reconstruction": "Reconstructing PNG payload candidates within the configured search scope…",
+            "jpeg_reconstruction": "Evaluating bounded JPEG reconstruction and referenced EXIF thumbnails…",
+            "jpeg_exif_thumbnails": "Checking referenced EXIF thumbnail components…",
+            "catalog_finalizing": "Finalizing the catalog and recovery evidence…",
         }
 
         def report(phase, completed, total):
