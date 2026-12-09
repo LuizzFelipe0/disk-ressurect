@@ -3,6 +3,7 @@ import io
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zipfile
 
@@ -19,6 +20,19 @@ class MemoryContentReader:
 
     def iter_chunks(self, reference):
         yield self.content_by_reference[reference.reference_id]
+
+
+class CancellingContentReader:
+    def __init__(self, chunks_by_reference, cancel_after_first_chunk, cancel_on_reference):
+        self.chunks_by_reference = chunks_by_reference
+        self.cancel_after_first_chunk = cancel_after_first_chunk
+        self.cancel_on_reference = cancel_on_reference
+
+    def iter_chunks(self, reference):
+        for index, chunk in enumerate(self.chunks_by_reference[reference.reference_id]):
+            yield chunk
+            if reference.reference_id == self.cancel_on_reference and index == 0:
+                self.cancel_after_first_chunk.set()
 
 
 def make_node(name, content, full_path=None):
@@ -225,6 +239,77 @@ class ExtractorOfficeFormatTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][0:2], (1, 1))
         self.assertEqual(events[0][2].status, "recovered")
+
+    def test_cancellation_discards_active_temporary_file_and_keeps_completed_output(self):
+        import threading
+
+        completed = b"%PDF-first-complete"
+        interrupted = b"%PDF-second-incomplete"
+        first = make_node("first.pdf", completed)
+        second = make_node("second.pdf", interrupted)
+        cancellation = threading.Event()
+        source = StorageSource("test-source", "raw_image", "test image", 4096, 512)
+        reader = CancellingContentReader({
+            first.candidate.content_reference.reference_id: [completed],
+            second.candidate.content_reference.reference_id: [b"%PDF-", b"remaining"],
+        }, cancellation, second.candidate.content_reference.reference_id)
+        extractor = Extractor(source, {first.node_id: first, second.node_id: second}, content_reader=reader)
+        extractor.set_filters(exts=[".pdf"], min_kb=0)
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+        with tempfile.TemporaryDirectory(dir=root) as output_dir:
+            self.assertEqual(1, extractor.extract(
+                output_dir, cancelled=cancellation.is_set,
+            ))
+            with open(os.path.join(output_dir, "first.pdf"), "rb") as recovered:
+                self.assertEqual(completed, recovered.read())
+            self.assertFalse(os.path.exists(os.path.join(output_dir, "second.pdf")))
+            self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(output_dir)))
+
+        self.assertEqual(["recovered", "cancelled"], [item.status for item in extractor.results])
+        self.assertEqual("Extraction cancelled; incomplete output was discarded", extractor.results[-1].reason)
+        self.assertTrue(extractor.cancelled)
+
+    def test_cancellation_after_container_validation_still_prevents_publication(self):
+        import threading
+
+        content = b"%PDF-complete"
+        node = make_node("cancelled.pdf", content)
+        cancellation = threading.Event()
+
+        class Validator:
+            @staticmethod
+            def supported_extensions():
+                return {".pdf"}
+
+            @staticmethod
+            def header_window(_extension):
+                return 4
+
+            @staticmethod
+            def matches(_extension, _header):
+                return True
+
+            @staticmethod
+            def validate_container_result(_path, _extension, _header):
+                cancellation.set()
+                return SimpleNamespace(status="valid", reason="valid")
+
+        source = StorageSource("test-source", "raw_image", "test image", 4096, 512)
+        extractor = Extractor(
+            source, {node.node_id: node},
+            content_reader=MemoryContentReader({node.candidate.content_reference.reference_id: content}),
+            signature_validator=Validator,
+        )
+        extractor.set_filters(exts=[".pdf"], min_kb=0)
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+        with tempfile.TemporaryDirectory(dir=root) as output_dir:
+            self.assertEqual(0, extractor.extract(
+                output_dir, cancelled=cancellation.is_set,
+            ))
+            self.assertEqual("cancelled", extractor.results[0].status)
+            self.assertEqual([], os.listdir(output_dir))
 
 
 if __name__ == "__main__":

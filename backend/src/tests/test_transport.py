@@ -92,6 +92,28 @@ class JsonLinesTransportTests(unittest.TestCase):
         }, observed[-1]["payload"])
         self.assertNotIn("advanced-operation", handler._active_cancellations)
 
+    def test_extraction_cancellation_token_is_prepared_and_cleaned(self):
+        handler = object.__new__(RecoveryCommandHandler)
+        handler._cancel_lock = threading.RLock()
+        handler._active_cancellations = {}
+        observed = []
+        handler.dispatch = lambda operation, payload, _emit: {
+            "operation": operation,
+            "prepared": payload["operationId"] in handler._active_cancellations,
+        }
+        request = {
+            "id": "extract", "operation": "extract",
+            "payload": {"operationId": "extract-operation"},
+        }
+
+        handler.prepare_cancellation(request)
+        handler.handle(request, observed.append)
+
+        self.assertEqual({
+            "operation": "extract", "prepared": True,
+        }, observed[-1]["payload"])
+        self.assertNotIn("extract-operation", handler._active_cancellations)
+
     def test_malformed_prepared_scan_discards_its_cancellation_token(self):
         handler = object.__new__(RecoveryCommandHandler)
         handler._cancel_lock = threading.RLock()

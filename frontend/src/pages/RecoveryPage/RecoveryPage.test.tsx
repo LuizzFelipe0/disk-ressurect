@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import type { RecoveryResult } from "../../types/recovery";
 import { RecoveryPage } from "./index";
+import { RecoveryStep } from "./steps/RecoveryStep";
+import { translate } from "../../i18n/translations";
+import type { RecoveryStepProps } from "./steps/types";
 
 const { recovery, treeRenderCount } = vi.hoisted(() => ({
   recovery: {
@@ -17,7 +20,8 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
     cancelAdvancedOperation: vi.fn(),
     runExpandedDiscovery: vi.fn(),
     exportPartial: vi.fn(),
-    advancedOperationKind: "" as "" | "discovery" | "partial",
+    advancedOperationKind: "" as "" | "discovery" | "partial" | "recovery",
+    recoveryCancellationRequested: false,
     expandedDiscoveryResult: null as import("../../types/recovery").ExpandedDiscoveryResult | null,
     expandedDiscoveryAttempted: false,
     partialExportResult: null as import("../../types/recovery").PartialExportResult | null,
@@ -288,6 +292,19 @@ describe("RecoveryPage audit details", () => {
     recovery.extensions.length = 0;
     recovery.buildCatalog = vi.fn();
     recovery.recover = vi.fn();
+  });
+
+  it("exposes cancellation while selected-file extraction is active", async () => {
+    const cancel = vi.fn();
+    const recoveryState = {
+      ...recovery, selectedIds: new Set(), outputDirectory: "C:\\Recovered", busy: true,
+      advancedOperationKind: "recovery", recoveryCancellationRequested: false,
+      recoveryResult: null, cancelAdvancedOperation: cancel,
+    } as unknown as RecoveryStepProps["recovery"];
+    render(<RecoveryStep recovery={recoveryState} language="pt-BR"
+      t={(key, values) => translate("pt-BR", key, values)} onBack={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancelar recuperação" }));
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("shows bounded per-file recovery outcomes in a separate overlay", async () => {

@@ -388,6 +388,7 @@ export interface RecoveryResult {
   statusCounts?: Record<string, number>;
   results?: Array<{ name: string; path: string; status: string; reason: string; bytesWritten: number }>;
   resultsTruncated?: boolean;
+  cancelled?: boolean;
 }
 
 export interface BackendRuntimeStatus {
@@ -421,6 +422,7 @@ export interface DesktopApi {
     outputDirectory: string;
     extensions: string[];
     minimumSizeKb: number;
+    operationId?: string;
   }): Promise<RecoveryResult>;
   chooseOutputDirectory(): Promise<string | null>;
   onProgress(callback: (progress: ProgressInfo) => void): () => void;

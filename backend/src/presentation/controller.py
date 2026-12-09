@@ -49,7 +49,7 @@ class RecoveryCommandHandler:
     def prepare_cancellation(self, message):
         """Register a cancellation token before a bounded worker starts."""
         if not isinstance(message, dict) or message.get("operation") not in {
-            "scan_catalog", "expanded_discovery", "partial_export",
+            "scan_catalog", "expanded_discovery", "partial_export", "extract",
         }:
             return
         payload = message.get("payload")
@@ -67,7 +67,7 @@ class RecoveryCommandHandler:
             request = CommandRequestDto.from_message(message)
             operation_id = request.payload.get("operationId")
             cancellation = None
-            if request.operation in {"scan_catalog", "expanded_discovery", "partial_export"} \
+            if request.operation in {"scan_catalog", "expanded_discovery", "partial_export", "extract"} \
                     and isinstance(operation_id, str) and operation_id:
                 with self._cancel_lock:
                     cancellation = self._active_cancellations.setdefault(
@@ -91,9 +91,9 @@ class RecoveryCommandHandler:
             )
             cleanup_operation_id = operation_id or raw_operation_id
             cancellable_request = (
-                request.operation in {"scan_catalog", "expanded_discovery", "partial_export"}
+                request.operation in {"scan_catalog", "expanded_discovery", "partial_export", "extract"}
                 if request is not None else isinstance(message, dict) and message.get("operation") in {
-                    "scan_catalog", "expanded_discovery", "partial_export",
+                    "scan_catalog", "expanded_discovery", "partial_export", "extract",
                 }
             )
             if cancellable_request and isinstance(cleanup_operation_id, str) and cleanup_operation_id:
@@ -139,6 +139,7 @@ class RecoveryCommandHandler:
         if operation == "extract":
             return recovery_commands.extract(
                 payload, self.session, self.recovery_service, self._progress(emit),
+                self._operation_cancelled,
             )
         if operation == "expanded_discovery":
             return recovery_commands.expanded_discovery(

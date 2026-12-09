@@ -8,7 +8,7 @@ def preview_file(payload, session, recovery_service):
     return recovery_service.preview_file(snapshot, session.get_node(request.node_id))
 
 
-def extract(payload, session, recovery_service, progress):
+def extract(payload, session, recovery_service, progress, cancelled=None):
     request = RecoveryRequestDto.from_payload(payload)
     snapshot = session.require_snapshot()
     selected = [session.get_node(node_id) for node_id in request.selected_node_ids]
@@ -21,6 +21,7 @@ def extract(payload, session, recovery_service, progress):
         extensions=request.extensions,
         min_file_size_kb=request.minimum_size_kb,
         progress_callback=progress,
+        cancellation_requested=lambda: cancelled(request.operation_id) if cancelled and request.operation_id else False,
     )
     details = tuple({
         "name": str(getattr(item.node, "name", ""))[:260],
@@ -41,6 +42,7 @@ def extract(payload, session, recovery_service, progress):
         results=details,
         results_truncated=len(summary.results) > len(details),
         status_counts=status_counts,
+        cancelled=bool(getattr(summary, "cancelled", False)),
     ).to_dict()
 
 

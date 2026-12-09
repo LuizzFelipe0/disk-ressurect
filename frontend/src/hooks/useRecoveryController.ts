@@ -31,7 +31,8 @@ export function useRecoveryController() {
   const [expandedDiscoveryResult, setExpandedDiscoveryResult] = useState<ExpandedDiscoveryResult | null>(null);
   const [expandedDiscoveryAttempted, setExpandedDiscoveryAttempted] = useState(false);
   const [partialExportResult, setPartialExportResult] = useState<PartialExportResult | null>(null);
-  const [advancedOperationKind, setAdvancedOperationKind] = useState<"discovery" | "partial" | null>(null);
+  const [advancedOperationKind, setAdvancedOperationKind] = useState<"discovery" | "partial" | "recovery" | null>(null);
+  const [recoveryCancellationRequested, setRecoveryCancellationRequested] = useState(false);
   const activeAdvancedOperationId = useRef<string | null>(null);
 
   const clearCatalog = useCallback(() => {
@@ -128,12 +129,14 @@ export function useRecoveryController() {
     const operationId = activeAdvancedOperationId.current;
     if (!operationId) return false;
     try {
-      return (await recoveryService.cancelOperation(operationId)).accepted;
+      const accepted = (await recoveryService.cancelOperation(operationId)).accepted;
+      if (accepted && advancedOperationKind === "recovery") setRecoveryCancellationRequested(true);
+      return accepted;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       return false;
     }
-  }, [setError]);
+  }, [advancedOperationKind, setError]);
 
   const chooseOutputDirectory = useCallback(async () => {
     try {
@@ -167,9 +170,12 @@ export function useRecoveryController() {
     }
     setError("");
     setProgress(null);
+    setAdvancedOperationKind("recovery");
+    setRecoveryCancellationRequested(false);
     setStatus("Recovering the selected items…");
     setRecoveryResult(null);
     const operationId = beginOperation();
+    activeAdvancedOperationId.current = operationId;
     try {
       const result = await recoveryService.recover({
         selectedNodeIds: [...selection.selectedIds], excludedNodeIds: [...selection.excludedIds],
@@ -177,21 +183,26 @@ export function useRecoveryController() {
       });
       if (sourceGeneration !== source.getGeneration() || catalogGeneration !== getCatalogGeneration()) return;
       setRecoveryResult(result);
-      setStatus(`Completed: ${result.recoveredCount} files recovered.`);
-      setProgress({ stage: "extract", completed: 1, total: 1, message: "Recovery completed." });
+      setStatus(result.cancelled ? "" : `Completed: ${result.recoveredCount} files recovered.`);
+      if (!result.cancelled) {
+        setProgress({ stage: "extract", completed: 1, total: 1, message: "Recovery completed." });
+      }
     } catch (cause) {
       if (sourceGeneration === source.getGeneration() && catalogGeneration === getCatalogGeneration()) {
         setError(cause instanceof Error ? cause.message : String(cause));
         setStatus("Recovery failed.");
       }
     } finally {
+      activeAdvancedOperationId.current = null;
+      setAdvancedOperationKind(null);
+      setRecoveryCancellationRequested(false);
       if (sourceGeneration === source.getGeneration() && catalogGeneration === getCatalogGeneration()) setBusy(false);
       finishOperation(operationId);
       recoveryCommandInFlight.current = false;
     }
   }, [selection.selectedIds, selection.excludedIds, extensions, outputDirectory, minimumSizeKb,
     source.getGeneration, ensureAdministrator, setError, setBusy, setProgress, setStatus,
-    beginOperation, finishOperation, getCatalogGeneration]);
+    beginOperation, finishOperation, getCatalogGeneration, setAdvancedOperationKind]);
 
   const setExtensionSelected = useCallback((extension: string, checked: boolean) => {
     setExtensions((current) => checked
@@ -212,6 +223,7 @@ export function useRecoveryController() {
     chooseOutputDirectory, recover, setExtensionSelected, setMinimumSizeKb, setOutputDirectory,
     ensureAdministrator, backendSessionGeneration, cancelCatalogBuild,
     expandedDiscoveryResult, expandedDiscoveryAttempted, partialExportResult, advancedOperationKind,
+    recoveryCancellationRequested,
     runExpandedDiscovery, exportPartial,
     cancelAdvancedOperation,
   };

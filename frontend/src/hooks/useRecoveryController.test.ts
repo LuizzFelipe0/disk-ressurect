@@ -233,6 +233,40 @@ describe("useRecoveryController backend lifecycle", () => {
     expect(recover).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels the active recovery operation and reports its cancellation result", async () => {
+    scanCatalog.mockResolvedValue({
+      recordCount: 1, availableExtensions: [".jpg"],
+      roots: [{ id: "photo", name: "photo.jpg", path: "photo.jpg", isDirectory: false, sizeBytes: 8, hasChildren: false }],
+    });
+    let finishRecovery!: (value: { candidateCount: number; recoveredCount: number; cancelled: boolean }) => void;
+    recover.mockReturnValueOnce(new Promise((resolve) => { finishRecovery = resolve; }));
+    cancelOperation.mockResolvedValueOnce({ accepted: true });
+    const { result } = renderHook(() => useRecoveryController());
+    await waitFor(() => expect(result.current.extensions).toEqual([".jpg", ".pdf"]));
+    act(() => result.current.selectVolume("1:4096"));
+    await act(async () => { await result.current.buildCatalog(); });
+    act(() => {
+      result.current.selectAll();
+      result.current.setOutputDirectory("C:\\Recovered");
+    });
+
+    let pendingRecovery!: Promise<void>;
+    act(() => { pendingRecovery = result.current.recover(); });
+    await waitFor(() => expect(recover).toHaveBeenCalledTimes(1));
+    const operationId = recover.mock.calls[0][0].operationId;
+    expect(operationId).toBeTruthy();
+    await act(async () => { expect(await result.current.cancelAdvancedOperation()).toBe(true); });
+    expect(cancelOperation).toHaveBeenCalledWith(operationId);
+    expect(result.current.recoveryCancellationRequested).toBe(true);
+
+    await act(async () => {
+      finishRecovery({ candidateCount: 1, recoveredCount: 0, cancelled: true });
+      await pendingRecovery;
+    });
+    expect(result.current.recoveryResult?.cancelled).toBe(true);
+    expect(result.current.status).toBe("");
+  });
+
   it("ignores a catalog response after its source volume changes", async () => {
     let finishBuild!: (value: { recordCount: number; availableExtensions: string[]; roots: never[] }) => void;
     scanCatalog.mockReturnValueOnce(new Promise((resolve) => { finishBuild = resolve; }));

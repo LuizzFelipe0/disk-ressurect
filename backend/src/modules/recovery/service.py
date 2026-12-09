@@ -76,6 +76,7 @@ class RecoveryWorkflow:
         min_file_size_kb=0,
         progress_callback: ProgressCallback | None = None,
         excluded_nodes=(),
+        cancellation_requested=None,
     ):
         if not isinstance(output_directory, (str, os.PathLike)) or not os.fspath(output_directory).strip():
             raise ValueError("Choose a recovery destination folder before extracting files")
@@ -103,9 +104,10 @@ class RecoveryWorkflow:
             selected_nodes=selected_nodes,
             progress_callback=result_callback,
             excluded_nodes=excluded_nodes,
+            cancelled=cancellation_requested,
         )
         results = list(extractor.results)
-        return ExtractionSummary(recovered_count, tuple(results))
+        return ExtractionSummary(recovered_count, tuple(results), extractor.cancelled)
 
     @staticmethod
     def _snapshot_source(snapshot):

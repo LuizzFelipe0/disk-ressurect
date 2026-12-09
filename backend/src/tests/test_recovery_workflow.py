@@ -2,6 +2,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -18,6 +19,17 @@ class MemoryContentReader:
 
     def iter_chunks(self, reference):
         yield self.contents[reference.reference_id]
+
+
+class CancellingMemoryContentReader:
+    def __init__(self, reference_id, cancellation):
+        self.reference_id = reference_id
+        self.cancellation = cancellation
+
+    def iter_chunks(self, reference):
+        self.cancellation.set()
+        yield b"%PDF-partial"
+        yield b"-tail"
 
 
 class FakeOutputGuard:
@@ -104,6 +116,30 @@ class RecoveryWorkflowTests(unittest.TestCase):
             summary = workflow.extract_selection(snapshot, [node], output_directory, {".jpg"})
             self.assertEqual(summary.results[0].status, "signature_mismatch")
             self.assertEqual(os.listdir(output_directory), [])
+
+    def test_cancellation_is_forwarded_and_does_not_publish_partial_output(self):
+        content = b"%PDF-partial-tail"
+        node = file_node(self.source, "notes.pdf", "notes.pdf", content)
+        cancellation = threading.Event()
+        snapshot = RecoveryCatalogSnapshot(
+            RecoveryCatalog({node.node_id: node}, [node]), source=self.source,
+        )
+        workflow = make_recovery_workflow(
+            output_guard=self.output_guard,
+            content_reader_factory=lambda _source: CancellingMemoryContentReader(
+                node.candidate.content_reference.reference_id, cancellation,
+            ),
+        )
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with tempfile.TemporaryDirectory(dir=repo_root) as output_directory:
+            summary = workflow.extract_selection(
+                snapshot, [node], output_directory, {".pdf"},
+                cancellation_requested=cancellation.is_set,
+            )
+            self.assertTrue(summary.cancelled)
+            self.assertEqual("cancelled", summary.results[0].status)
+            self.assertFalse(os.path.exists(os.path.join(output_directory, "notes.pdf")))
+            self.assertEqual([], os.listdir(output_directory))
 
 
 if __name__ == "__main__":

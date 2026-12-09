@@ -12,6 +12,7 @@ export const RecoveryStep: React.FC<RecoveryStageProps> = ({ recovery, language,
     <p>{t("chooseDestinationDescription")}</p></PageIntro>
   <Card size="sm" variant="flat">
     <div><strong>{t("selectedItems")}: {recovery.selectedIds.size}</strong></div>
+    {recovery.recoveryResult?.cancelled && <p role="status">{t("recoveryCancelled")}</p>}
     <DestinationRow>
       <DestinationInput><FormField label={t("saveFiles")}><Input type="text" aria-label={t("saveFiles")}
         value={recovery.outputDirectory} disabled={recovery.busy} placeholder={t("chooseFolderPlaceholder")}
@@ -27,6 +28,13 @@ export const RecoveryStep: React.FC<RecoveryStageProps> = ({ recovery, language,
     {recovery.advancedOperationKind === "partial" && <Button className="brand-button--ghost"
       variant="ghost" size="md" onClick={() => void recovery.cancelAdvancedOperation()}>
       {t("cancelAdvanced")}</Button>}
+    {recovery.advancedOperationKind === "recovery" && <>
+      {recovery.recoveryCancellationRequested && <p role="status">{t("cancelRequested")}</p>}
+      <Button className="brand-button--ghost" variant="ghost" size="md"
+        disabled={recovery.recoveryCancellationRequested}
+        onClick={() => void recovery.cancelAdvancedOperation()}>
+        {t(recovery.recoveryCancellationRequested ? "cancelRequested" : "cancelRecovery")}</Button>
+    </>}
     {recovery.partialExportResult && <div aria-live="polite">
       <p>{t("partialResultSummary", {
         status: recovery.partialExportResult.status,

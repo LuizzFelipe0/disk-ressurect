@@ -29,6 +29,7 @@ class RecoveryProgress:
 class ExtractionSummary:
     recovered_count: int
     results: tuple[ExtractionResult, ...]
+    cancelled: bool = False
 
 
 CandidateDeletionState = Literal["deleted", "not_deleted", "unknown"]

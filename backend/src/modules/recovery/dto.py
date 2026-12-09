@@ -8,6 +8,7 @@ class RecoveryRequestDto:
     output_directory: str
     extensions: tuple[str, ...]
     minimum_size_kb: int
+    operation_id: str | None = None
 
     @classmethod
     def from_payload(cls, payload):
@@ -16,6 +17,7 @@ class RecoveryRequestDto:
         extensions = payload.get("extensions", [])
         output_directory = payload.get("outputDirectory", "")
         minimum_size = payload.get("minimumSizeKb", 0)
+        operation_id = payload.get("operationId")
         for field_name, value in (("selectedNodeIds", selected), ("excludedNodeIds", excluded), ("extensions", extensions)):
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 raise ValueError(f"{field_name} must be a list of strings")
@@ -29,9 +31,11 @@ class RecoveryRequestDto:
             raise ValueError("minimumSizeKb must be a non-negative integer") from exc
         if minimum_size < 0:
             raise ValueError("minimumSizeKb must be a non-negative integer")
+        if operation_id is not None and (not isinstance(operation_id, str) or not operation_id):
+            raise ValueError("operationId must be a non-empty string")
         return cls(
             tuple(selected), tuple(excluded), output_directory, tuple(extensions),
-            minimum_size,
+            minimum_size, operation_id,
         )
 
 
@@ -43,6 +47,7 @@ class RecoveryResultDto:
     results: tuple[dict, ...] = ()
     results_truncated: bool = False
     status_counts: dict[str, int] | None = None
+    cancelled: bool = False
 
     def to_dict(self):
         return {
@@ -55,4 +60,5 @@ class RecoveryResultDto:
             "statusCounts": dict(self.status_counts or {}),
             "results": list(self.results),
             "resultsTruncated": self.results_truncated,
+            "cancelled": self.cancelled,
         }

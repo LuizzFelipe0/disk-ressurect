@@ -9,6 +9,10 @@ from infrastructure.formats.signature import FileSignatureValidator
 from infrastructure.filesystems.recovery_output_writer import RecoveryOutputWriter, UnsafeRecoveryPath
 
 
+class ExtractionCancelled(Exception):
+    """Raised at a cooperative boundary when the owner cancels extraction."""
+
+
 class Extractor:
     """Stream generic content references through the recovery validation pipeline."""
 
@@ -53,6 +57,7 @@ class Extractor:
         selected_nodes: Iterable[object] | None = None,
         progress_callback: Callable[[int, int, ExtractionResult], None] | None = None,
         excluded_nodes: Iterable[object] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ):
         candidates = self.candidate_nodes()
         if selected_nodes is None:
@@ -62,15 +67,22 @@ class Extractor:
 
         self.results = []
         recovered_count = 0
+        self.cancelled = False
         for completed, node in enumerate(targets, 1):
-            result = self._extract_one(out_dir, node)
+            if cancelled is not None and cancelled():
+                self.cancelled = True
+                break
+            result = self._extract_one(out_dir, node, cancelled=cancelled)
             self.results.append(result)
             recovered_count += result.status == "recovered"
             if progress_callback is not None:
                 progress_callback(completed, len(targets), result)
+            if result.status == "cancelled":
+                self.cancelled = True
+                break
         return recovered_count
 
-    def _extract_one(self, out_dir, node):
+    def _extract_one(self, out_dir, node, *, cancelled=None):
         temporary_path = None
         created_directories = ()
         published = False
@@ -91,12 +103,14 @@ class Extractor:
             header_limit = self.signature_validator.header_window(extension)
             output, temporary_path = self.output_writer.open_temporary(temporary_path_template)
             with output:
-                for chunk in self.content_reader.iter_chunks(reference):
+                for chunk in self._read_chunks(reference, cancelled):
                     if len(header) < header_limit:
                         header.extend(chunk[:header_limit - len(header)])
                     self.output_writer.write_chunk(output, chunk)
                     digest.update(chunk)
                     bytes_written += len(chunk)
+
+            self._raise_if_cancelled(cancelled)
 
             if bytes_written != reference.size_bytes:
                 return ExtractionResult(
@@ -128,6 +142,7 @@ class Extractor:
                         node, "invalid_container", str(container_error), bytes_written,
                     )
 
+            self._raise_if_cancelled(cancelled)
             self.output_writer.publish(temporary_path, destination)
             published = True
             return ExtractionResult(
@@ -137,6 +152,8 @@ class Extractor:
             )
         except UnsafeRecoveryPath as exc:
             return ExtractionResult(node, "invalid_path", str(exc), bytes_written)
+        except ExtractionCancelled:
+            return ExtractionResult(node, "cancelled", "Extraction cancelled; incomplete output was discarded", bytes_written)
         except ContentReadError as exc:
             return ExtractionResult(node, exc.status, exc.reason, bytes_written)
         except OSError as exc:
@@ -147,3 +164,17 @@ class Extractor:
             self.output_writer.discard(temporary_path)
             if not published:
                 self.output_writer.cleanup_empty_directories(created_directories)
+
+    def _read_chunks(self, reference, cancelled):
+        chunks = iter(self.content_reader.iter_chunks(reference))
+        while True:
+            self._raise_if_cancelled(cancelled)
+            try:
+                yield next(chunks)
+            except StopIteration:
+                return
+
+    @staticmethod
+    def _raise_if_cancelled(cancelled):
+        if cancelled is not None and cancelled():
+            raise ExtractionCancelled()
