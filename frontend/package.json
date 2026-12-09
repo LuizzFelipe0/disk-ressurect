@@ -59,7 +59,10 @@
         "from": "../LICENSE",
         "to": "LICENSE"
       },
-      "THIRD_PARTY_NOTICES"
+      {
+        "from": "../THIRD_PARTY_NOTICES",
+        "to": "THIRD_PARTY_NOTICES"
+      }
     ],
     "win": {
       "target": [
@@ -82,7 +85,7 @@
           "to": "LICENSE"
         },
         {
-          "from": "THIRD_PARTY_NOTICES",
+          "from": "../THIRD_PARTY_NOTICES",
           "to": "THIRD_PARTY_NOTICES"
         }
       ]
@@ -111,7 +114,7 @@
           "to": "LICENSE"
         },
         {
-          "from": "THIRD_PARTY_NOTICES",
+          "from": "../THIRD_PARTY_NOTICES",
           "to": "THIRD_PARTY_NOTICES"
         }
       ]
