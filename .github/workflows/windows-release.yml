@@ -112,7 +112,7 @@ jobs:
           $provenance | ConvertTo-Json | Set-Content -LiteralPath projects/disk-ressurect/dist/candidate-provenance.json -Encoding utf8
           $candidateDirectory = "projects/disk-ressurect/dist/release-candidate"
           New-Item -ItemType Directory -Path $candidateDirectory -Force | Out-Null
-          foreach ($candidateFile in @($installerPath, $portablePath, "projects/disk-ressurect/dist/SHA256SUMS.txt", "projects/disk-ressurect/dist/candidate-provenance.json", "projects/disk-ressurect/RELEASE_NOTES_v0.3.0.md")) {
+          foreach ($candidateFile in @($installerPath, $portablePath, "projects/disk-ressurect/dist/SHA256SUMS.txt", "projects/disk-ressurect/dist/candidate-provenance.json")) {
             Copy-Item -LiteralPath $candidateFile -Destination $candidateDirectory
           }
 
