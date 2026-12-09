@@ -55,7 +55,10 @@
       "dist/**/*",
       "disk-ressurect.ico",
       "package.json",
-      "LICENSE",
+      {
+        "from": "../LICENSE",
+        "to": "LICENSE"
+      },
       "THIRD_PARTY_NOTICES"
     ],
     "win": {
@@ -75,7 +78,7 @@
           "to": "disk-ressurect.ico"
         },
         {
-          "from": "LICENSE",
+          "from": "../LICENSE",
           "to": "LICENSE"
         },
         {
@@ -104,7 +107,7 @@
           "to": "disk-ressurect-logo.png"
         },
         {
-          "from": "LICENSE",
+          "from": "../LICENSE",
           "to": "LICENSE"
         },
         {
