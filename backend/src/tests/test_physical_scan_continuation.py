@@ -827,6 +827,42 @@ class PhysicalScanContinuationTests(unittest.TestCase):
         self.assertIn("different storage source", events[-1]["error"])
         self.assertEqual(0, validation.raw_calls)
 
+    def test_source_identity_change_during_final_page_prevents_catalog_publication(self):
+        image, _expected = make_image(((128, b"single-page"),))
+        handler, volume_id, validation, _factory, options = self.make_handler(
+            image, ((0, 2048),),
+        )
+        validation.on_validate = lambda count: (
+            handler.synthetic_source_identity.__setitem__(
+                0, PhysicalDisk(2, "Replacement synthetic source", len(image), "other-serial"),
+            ) if count == 1 else None
+        )
+        commit_generation = Mock(wraps=handler.session.commit_scan_generation)
+        handler.session.commit_scan_generation = commit_generation
+        content_store = handler.catalog_builder.content_reference_store
+        abort_catalog = Mock(wraps=content_store.abort_catalog)
+        content_store.abort_catalog = abort_catalog
+        events = []
+
+        handler.handle({
+            "id": "changed-source-final-page", "operation": "scan_catalog",
+            "payload": {
+                "volumeId": volume_id, "includeOrphaned": True,
+                "forceFreshValidation": True, "operationId": "source-changed-final-page",
+                "carvingOptions": {
+                    "scanBudgetGiB": options.scan_budget_gib,
+                    "maxFiles": options.max_files,
+                    "maxRetainedMiB": options.max_retained_mib,
+                    "maxCandidateReadMiBPerFormat": options.max_candidate_read_mib_per_format,
+                },
+            },
+        }, events.append)
+
+        self.assertEqual("error", events[-1]["type"])
+        self.assertIn("different storage source", events[-1]["error"])
+        commit_generation.assert_not_called()
+        abort_catalog.assert_called_once_with()
+
 
 def physical_source_id(source_factory):
     return source_factory.source.source_id
