@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Callable, Iterable
 
 from modules.deep_scan.entities import CarvedCandidateReference, CarvingCheckpoint
 from infrastructure.formats.candidate_readers import candidate_extension, reader_for
 from infrastructure.formats.contracts import CandidateReadContext
+from infrastructure.formats.candidate_readers.iso_bmff import (
+    MAX_STREAMED_ISO_BMFF_BYTES,
+    MAX_STREAMED_ISO_BMFF_BOXES,
+    MAX_STREAMED_ISO_BMFF_METADATA_BYTES,
+    MAX_STREAMED_ISO_BMFF_SECONDS,
+    STREAMED_ISO_BMFF_READ_CHUNK_BYTES,
+    read_iso_bmff_streaming,
+)
 from infrastructure.formats.registry import (
     EXTENSIONS_BY_FAMILY,
     FORMAT_SIGNATURES,
@@ -28,13 +37,22 @@ class CarvedContent:
 
     offset: int
     extension: str
-    data: bytes
+    data: bytes | None
     strategy: str = "contiguous_carving"
     evidence: dict | None = None
+    logical_size_bytes: int | None = None
+    sha256_digest: bytes | None = None
+    candidate_range_end: int | None = None
 
     @property
     def size_bytes(self):
-        return len(self.data)
+        return len(self.data) if self.logical_size_bytes is None else self.logical_size_bytes
+
+    @property
+    def content_digest(self):
+        if self.sha256_digest is not None:
+            return bytes(self.sha256_digest)
+        return hashlib.sha256(self.data or b"").digest()
 
 
 @dataclass(frozen=True)
@@ -61,6 +79,16 @@ class ContentCarveResult:
     png_signature_set_truncated: bool = False
     jpeg_signature_offsets: tuple[int, ...] = ()
     jpeg_signature_set_truncated: bool = False
+    cancelled: bool = False
+    streaming_iso_bmff_candidates: int = 0
+    streaming_validation_bytes_read: int = 0
+    streaming_digest_bytes_read: int = 0
+    streaming_source_bytes_requested: int = 0
+    streaming_source_bytes_returned: int = 0
+    streaming_source_read_operations: int = 0
+    streaming_max_read_request_bytes: int = 0
+    streaming_stop_reasons: tuple[tuple[str, int], ...] = ()
+    streaming_retained_payload_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -105,6 +133,8 @@ class RawContentCarver:
     DEFAULT_MAX_FILES = 256
     DEFAULT_MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024
     MAX_PNG_SIGNATURE_OFFSETS = 256
+    MAX_STREAMED_ISO_BMFF_BYTES = MAX_STREAMED_ISO_BMFF_BYTES
+    STREAMING_PROFILE_VERSION = "iso-bmff-stream-v1"
 
     def __init__(
         self,
@@ -119,6 +149,8 @@ class RawContentCarver:
         max_candidate_restore_bytes=None,
         max_decoded_png_bytes=DEFAULT_MAX_DECODED_PNG_BYTES,
         max_files=DEFAULT_MAX_FILES,
+        monotonic=time.monotonic,
+        max_iso_bmff_seconds=MAX_STREAMED_ISO_BMFF_SECONDS,
     ):
         self.disk = disk
         self.chunk_size = max(512, int(chunk_size))
@@ -135,6 +167,8 @@ class RawContentCarver:
         )
         self.max_files = max(0, int(max_files))
         self.max_decoded_png_bytes = max(0, int(max_decoded_png_bytes))
+        self.monotonic = monotonic
+        self.max_iso_bmff_seconds = max(0.001, float(max_iso_bmff_seconds))
 
     def scan(
         self,
@@ -145,12 +179,14 @@ class RawContentCarver:
         retained_candidates: Iterable | None = None,
         retained_candidate_data: dict | None = None,
         candidate_restore_ranges: Iterable[tuple[int, int]] | None = None,
+        candidate_ranges: Iterable[tuple[int, int]] | None = None,
         require_all_retained_candidates: bool = False,
         checkpoint_callback: Callable[[CarvingCheckpoint | None], None] | None = None,
         ranges_truncated: bool = False,
         collect_png_signatures: bool = False,
         collect_jpeg_signatures: bool = False,
         defer_png_signature_scan: bool = False,
+        cancellation_requested: Callable[[], bool] | None = None,
     ) -> ContentCarveResult:
         """Scan half-open physical disk intervals and return validated files.
 
@@ -160,6 +196,14 @@ class RawContentCarver:
         """
         merged_ranges = self._merge_ranges(ranges, int(self.disk.size))
         disk_size = int(self.disk.size)
+        merged_candidate_ranges = self._merge_ranges(
+            candidate_ranges if candidate_ranges is not None else merged_ranges,
+            disk_size,
+        )
+        candidate_range_fingerprint = (
+            self._range_fingerprint(merged_candidate_ranges, disk_size)
+            if candidate_ranges is not None else ""
+        )
         bytes_per_sector = int(getattr(self.disk, "bytes_per_sector", 512) or 512)
         range_fingerprint = self._range_fingerprint(merged_ranges, disk_size)
         collect_png_signatures = bool(collect_png_signatures)
@@ -167,7 +211,8 @@ class RawContentCarver:
         scan_profile = self._scan_profile(collect_png_signatures, collect_jpeg_signatures)
         if not self._checkpoint_matches(
             resume_checkpoint, merged_ranges, disk_size, bytes_per_sector,
-            range_fingerprint, scan_profile,
+            range_fingerprint, scan_profile, candidate_range_fingerprint,
+            merged_candidate_ranges,
         ):
             resume_checkpoint = None
 
@@ -191,6 +236,7 @@ class RawContentCarver:
                 *args,
                 png_signature_offsets=tuple(sorted(png_signature_offsets)),
                 png_signature_set_truncated=png_signature_set_truncated,
+                candidate_range_fingerprint=candidate_range_fingerprint,
             )
 
         if resume_checkpoint is not None:
@@ -235,8 +281,8 @@ class RawContentCarver:
                     "A committed raw candidate failed source revalidation; "
                     "the previous catalog generation was preserved."
                 )
-            retained_bytes = sum(len(item.data) for item in files)
-            seen_content.update(hashlib.sha256(item.data).digest() for item in files)
+            retained_bytes = sum(len(item.data or b"") for item in files)
+            seen_content.update(item.content_digest for item in files)
             seen_offsets.update((item.extension, item.offset) for item in files)
         candidates_by_extension = {extension: 0 for extension, _ in self.FORMAT_SIGNATURES}
         bytes_by_extension = {extension: 0 for extension, _ in self.FORMAT_SIGNATURES}
@@ -245,6 +291,16 @@ class RawContentCarver:
         decoded_size_limits_by_extension = {extension: False for extension, _ in self.FORMAT_SIGNATURES}
 
         stop_scan = False
+        cancelled = False
+        streaming_iso_bmff_candidates = 0
+        streaming_validation_bytes_read = 0
+        streaming_digest_bytes_read = 0
+        streaming_source_bytes_requested = 0
+        streaming_source_bytes_returned = 0
+        streaming_source_read_operations = 0
+        streaming_max_read_request_bytes = 0
+        streaming_stop_reasons = {}
+        streaming_retained_payload_bytes = 0
         cursor_checkpoint = None
         initial_carry = (
             resume_checkpoint.signature_carry
@@ -278,6 +334,14 @@ class RawContentCarver:
             if cursor >= range_end:
                 continue
             while cursor < range_end and completed < self.max_scan_bytes:
+                if cancellation_requested is not None and cancellation_requested():
+                    cursor_checkpoint = make_checkpoint(
+                        merged_ranges, index, cursor, carry, range_fingerprint, scan_profile,
+                        disk_size, bytes_per_sector, cumulative_bytes_scanned + completed, files,
+                    )
+                    cancelled = True
+                    stop_scan = True
+                    break
                 request_size = min(self.chunk_size, range_end - cursor,
                                    self.max_scan_bytes - completed)
                 if request_size <= 0:
@@ -351,6 +415,11 @@ class RawContentCarver:
                     if format_remaining <= 0:
                         candidate_limits_by_extension[family] = True
                         continue
+                    candidate_range_end = self._candidate_range_end(
+                        candidate_offset, merged_candidate_ranges,
+                    )
+                    if candidate_range_end is None:
+                        continue
                     candidates_by_extension[family] += 1
                     # Reuse only the bytes read in this iteration. A saved carry
                     # may come from an earlier pass and must be revalidated.
@@ -359,8 +428,9 @@ class RawContentCarver:
                         candidate, bytes_read, limit_reason = self._read_candidate(
                             family,
                             candidate_offset,
-                            range_end,
+                            candidate_range_end,
                             format_remaining,
+                            cancellation_requested=cancellation_requested,
                         )
                     finally:
                         self._candidate_scan_window = None
@@ -369,27 +439,100 @@ class RawContentCarver:
                     file_size_limits_by_extension[family] |= limit_reason == "file_size"
                     decoded_size_limits_by_extension[family] |= limit_reason == "decoded_data"
                     candidate_limits_by_extension[family] |= limit_reason == "candidate_budget"
+                    streaming_result = candidate if hasattr(candidate, "sha256") and hasattr(
+                        candidate, "digest_bytes_read",
+                    ) else None
+                    if streaming_result is not None:
+                        streaming_iso_bmff_candidates += 1
+                        streaming_retained_payload_bytes += len(streaming_result.data or b"")
+                        if streaming_result.stop_reason is not None:
+                            reason = str(streaming_result.stop_reason)
+                            streaming_stop_reasons[reason] = (
+                                streaming_stop_reasons.get(reason, 0) + 1
+                            )
+                        streaming_validation_bytes_read += streaming_result.validation_bytes_read
+                        streaming_digest_bytes_read += streaming_result.digest_bytes_read
+                        streaming_source_bytes_requested += streaming_result.source_bytes_requested
+                        streaming_source_bytes_returned += streaming_result.source_bytes_returned
+                        streaming_source_read_operations += streaming_result.source_read_operations
+                        streaming_max_read_request_bytes = max(
+                            streaming_max_read_request_bytes,
+                            streaming_result.max_read_request_bytes,
+                        )
+                        if streaming_result.stop_reason == "cancelled":
+                            cancelled = True
+                            stop_offset = candidate_offset
+                            cursor_checkpoint = make_checkpoint(
+                                merged_ranges, index, candidate_offset, b"", range_fingerprint,
+                                scan_profile, disk_size, bytes_per_sector,
+                                cumulative_bytes_scanned + completed, files,
+                            )
+                            stop_scan = True
+                            break
+                        if streaming_result.stop_reason in {
+                            "candidate_budget", "metadata_budget", "time_limit",
+                        }:
+                            candidate_limits_by_extension[family] = True
+                            candidate_limit_reached |= (
+                                streaming_result.stop_reason != "candidate_budget"
+                                or candidate_bytes_read >= self.max_candidate_read_bytes
+                            )
+                            stop_offset = candidate_offset
+                            cursor_checkpoint = make_checkpoint(
+                                merged_ranges, index, candidate_offset, b"", range_fingerprint,
+                                scan_profile, disk_size, bytes_per_sector,
+                                cumulative_bytes_scanned + completed, files,
+                            )
+                            stop_scan = True
+                            break
+                        file_size_limits_by_extension[family] |= (
+                            streaming_result.stop_reason == "file_size"
+                        )
+                        if streaming_result.stop_reason is not None:
+                            candidate = None
                     if candidate is not None:
-                        digest = hashlib.sha256(candidate).digest()
+                        digest = (
+                            bytes.fromhex(streaming_result.sha256)
+                            if streaming_result is not None and streaming_result.sha256
+                            else hashlib.sha256(candidate).digest()
+                        )
                         if digest in seen_content:
                             continue
-                        if retained_bytes + len(candidate) > self.max_total_file_bytes:
+                        payload_bytes = len(candidate.data or b"") if streaming_result is not None else len(candidate)
+                        if retained_bytes + payload_bytes > self.max_total_file_bytes:
                             retained_bytes_limit_reached = True
                             stop_offset = candidate_offset
                             break
                         if digest not in seen_content:
                             seen_content.add(digest)
-                            extension = candidate_extension(
-                                format_for_family(family).reader_id, family, candidate,
+                            extension = (
+                                streaming_result.extension
+                                if streaming_result is not None else candidate_extension(
+                                    format_for_family(family).reader_id, family, candidate,
+                                )
                             )
                             if extension is None:
                                 continue
-                            files.append(CarvedContent(candidate_offset, extension, candidate))
+                            if streaming_result is not None:
+                                candidate = CarvedContent(
+                                    candidate_offset, extension, streaming_result.data,
+                                    logical_size_bytes=streaming_result.size_bytes,
+                                    sha256_digest=digest,
+                                    candidate_range_end=candidate_range_end,
+                                )
+                            else:
+                                candidate = CarvedContent(
+                                    candidate_offset, extension, candidate,
+                                    candidate_range_end=candidate_range_end,
+                                )
+                            files.append(candidate)
                             signature_skip_until = max(
-                                signature_skip_until, candidate_offset + len(candidate),
+                                signature_skip_until, candidate_offset + candidate.size_bytes,
                             )
-                            retained_bytes += len(candidate)
-                            pos = max(pos, candidate_offset - buffer_start + len(candidate))
+                            retained_bytes += payload_bytes
+                            pos = max(
+                                pos, candidate_offset - buffer_start + candidate.size_bytes,
+                            )
                             if len(files) >= self.max_files:
                                 file_count_limit_reached = True
                                 signature_offset = self.SIGNATURE_OFFSETS.get(family, 0)
@@ -532,6 +675,16 @@ class RawContentCarver:
             png_signature_set_truncated,
             tuple(sorted(jpeg_signature_offsets)),
             jpeg_signature_set_truncated,
+            cancelled,
+            streaming_iso_bmff_candidates,
+            streaming_validation_bytes_read,
+            streaming_digest_bytes_read,
+            streaming_source_bytes_requested,
+            streaming_source_bytes_returned,
+            streaming_source_read_operations,
+            streaming_max_read_request_bytes,
+            tuple(sorted(streaming_stop_reasons.items())),
+            streaming_retained_payload_bytes,
         )
 
     def _restore_candidates(self, references, ranges, retained_candidate_data=None,
@@ -543,6 +696,8 @@ class RawContentCarver:
                               if start <= reference.offset < end), None)
             if range_end is None or reference.extension not in self.SIGNATURES_BY_EXTENSION:
                 continue
+            if reference.range_end is not None:
+                range_end = min(range_end, reference.range_end)
             remaining_budget = None
             if max_bytes is not None:
                 remaining_budget = int(max_bytes) - bytes_read_total
@@ -566,6 +721,7 @@ class RawContentCarver:
                         reference.size_bytes + self.chunk_size,
                         self.max_candidate_read_bytes,
                     ),
+                    candidate_end=range_end,
                 )
             finally:
                 self.max_file_bytes = original_max_file_bytes
@@ -576,15 +732,34 @@ class RawContentCarver:
                     "Candidate restoration read budget exhausted; "
                     "the previous catalog generation was preserved."
                 )
-            if (candidate is not None and len(candidate) == reference.size_bytes
-                    and hashlib.sha256(candidate).hexdigest() == reference.sha256):
+            candidate_digest = (
+                candidate.sha256 if hasattr(candidate, "sha256")
+                else hashlib.sha256(candidate).hexdigest() if candidate is not None else None
+            )
+            candidate_size = (
+                candidate.size_bytes if hasattr(candidate, "size_bytes")
+                else len(candidate) if candidate is not None else None
+            )
+            if (candidate is not None and candidate_size == reference.size_bytes
+                    and candidate_digest == reference.sha256):
                 retained_data = (retained_candidate_data or {}).get(
                     (reference.offset, reference.sha256),
                 )
                 if (retained_data is not None and len(retained_data) == reference.size_bytes
                         and hashlib.sha256(retained_data).hexdigest() == reference.sha256):
                     candidate = retained_data
-                restored.append(CarvedContent(reference.offset, reference.extension, candidate))
+                if hasattr(candidate, "sha256"):
+                    restored.append(CarvedContent(
+                        reference.offset, candidate.extension, candidate.data,
+                        logical_size_bytes=candidate.size_bytes,
+                        sha256_digest=bytes.fromhex(candidate.sha256),
+                        candidate_range_end=range_end,
+                    ))
+                else:
+                    restored.append(CarvedContent(
+                        reference.offset, reference.extension, candidate,
+                        candidate_range_end=range_end,
+                    ))
         return restored, bytes_read_total
 
     @classmethod
@@ -637,7 +812,17 @@ class RawContentCarver:
              for family, signature in cls.FORMAT_SIGNATURES],
             separators=(",", ":"),
         ).encode("ascii")
-        profile = b"raw-carver-structure-v2:" + payload
+        stream_limits = ":".join(str(value) for value in (
+            MAX_STREAMED_ISO_BMFF_BYTES,
+            MAX_STREAMED_ISO_BMFF_METADATA_BYTES,
+            MAX_STREAMED_ISO_BMFF_BOXES,
+            MAX_STREAMED_ISO_BMFF_SECONDS,
+            STREAMED_ISO_BMFF_READ_CHUNK_BYTES,
+        )).encode("ascii")
+        profile = (
+            b"raw-carver-structure-v3:" + cls.STREAMING_PROFILE_VERSION.encode("ascii")
+            + b":" + stream_limits + b":" + payload
+        )
         if collect_png_signatures:
             profile += b":png-signatures-v2-paged"
         if collect_jpeg_signatures:
@@ -654,14 +839,17 @@ class RawContentCarver:
 
     @classmethod
     def _checkpoint_matches(cls, checkpoint, ranges, disk_size, bytes_per_sector,
-                            range_fingerprint, scan_profile):
+                            range_fingerprint, scan_profile,
+                            candidate_range_fingerprint=None, candidate_ranges=None):
         if checkpoint is None:
             return False
         if (not isinstance(checkpoint, CarvingCheckpoint)
                 or checkpoint.scan_profile != scan_profile
                 or checkpoint.disk_size != disk_size
                 or checkpoint.bytes_per_sector != bytes_per_sector
-                or checkpoint.next_offset > disk_size):
+                or checkpoint.next_offset > disk_size
+                or (candidate_range_fingerprint is not None
+                    and checkpoint.candidate_range_fingerprint != candidate_range_fingerprint)):
             return False
         if checkpoint.processed_range_fingerprint:
             prefix = cls._prefix_ranges_through_offset(ranges, checkpoint.next_offset)
@@ -677,11 +865,21 @@ class RawContentCarver:
                     return False
             elif checkpoint.next_offset != 0:
                 return False
+        eligible_candidate_ranges = candidate_ranges if candidate_ranges is not None else ranges
         return all(
             item.extension in cls.SIGNATURES_BY_EXTENSION
             and item.offset + item.size_bytes <= disk_size
-            and item.size_bytes <= cls.DEFAULT_MAX_FILE_BYTES
-            and any(start <= item.offset < end for start, end in ranges)
+            and item.size_bytes <= (
+                cls.MAX_STREAMED_ISO_BMFF_BYTES
+                if item.extension.casefold() in {".mp4", ".mov"}
+                else cls.DEFAULT_MAX_FILE_BYTES
+            )
+            and (item.range_end is None or (
+                item.offset + item.size_bytes <= item.range_end <= disk_size
+            ))
+            and (item.size_bytes <= cls.DEFAULT_MAX_FILE_BYTES or item.range_end is not None)
+            and any(start <= item.offset and item.offset + item.size_bytes <= end
+                    for start, end in eligible_candidate_ranges)
             for item in checkpoint.candidates
         ) and len(checkpoint.png_signature_offsets) <= cls.MAX_PNG_SIGNATURE_OFFSETS and all(
             any(start <= offset < end for start, end in ranges)
@@ -691,12 +889,14 @@ class RawContentCarver:
     @classmethod
     def _make_checkpoint(cls, ranges, range_index, next_offset, carry, range_fingerprint,
                          scan_profile, disk_size, bytes_per_sector, bytes_scanned, files,
-                         *, png_signature_offsets=(), png_signature_set_truncated=False):
+                         *, png_signature_offsets=(), png_signature_set_truncated=False,
+                         candidate_range_fingerprint=""):
         references = tuple(CarvedCandidateReference(
             offset=item.offset,
             extension=item.extension,
-            size_bytes=len(item.data),
-            sha256=hashlib.sha256(item.data).hexdigest(),
+            size_bytes=item.size_bytes,
+            sha256=item.content_digest.hex(),
+            range_end=item.candidate_range_end,
         ) for item in files)
         return CarvingCheckpoint(
             range_fingerprint=range_fingerprint,
@@ -713,6 +913,7 @@ class RawContentCarver:
             ),
             png_signature_offsets=tuple(png_signature_offsets),
             png_signature_set_truncated=bool(png_signature_set_truncated),
+            candidate_range_fingerprint=candidate_range_fingerprint,
         )
 
     @classmethod
@@ -730,7 +931,8 @@ class RawContentCarver:
         position, family = min(candidates)
         return family, position
 
-    def _read_candidate(self, extension, offset, range_end, byte_budget):
+    def _read_candidate(self, extension, offset, range_end, byte_budget, *,
+                        cancellation_requested=None, candidate_end=None):
         family = self.FAMILY_BY_EXTENSION.get(extension, extension)
         definition = format_for_family(family)
         if definition is None:
@@ -746,10 +948,44 @@ class RawContentCarver:
             chunk_size=self.chunk_size,
             max_file_bytes=self.max_file_bytes,
             max_decoded_png_bytes=self.max_decoded_png_bytes,
+            monotonic=self.monotonic,
         )
+        if definition.reader_id == "iso_bmff":
+            max_candidate_bytes = self.MAX_STREAMED_ISO_BMFF_BYTES
+            if self.max_file_bytes != self.DEFAULT_MAX_FILE_BYTES:
+                max_candidate_bytes = min(max_candidate_bytes, self.max_file_bytes)
+            io_metrics = {"requested": 0, "returned": 0, "operations": 0, "max_request": 0}
+            self._active_iso_bmff_io_metrics = io_metrics
+            try:
+                result = read_iso_bmff_streaming(
+                    context, offset, range_end, byte_budget,
+                    candidate_end=candidate_end,
+                    cancellation_requested=cancellation_requested,
+                    max_candidate_bytes=max_candidate_bytes,
+                    max_seconds=self.max_iso_bmff_seconds,
+                )
+            finally:
+                self._active_iso_bmff_io_metrics = None
+            result = replace(
+                result,
+                source_bytes_requested=io_metrics["requested"],
+                source_bytes_returned=io_metrics["returned"],
+                source_read_operations=io_metrics["operations"],
+                max_read_request_bytes=io_metrics["max_request"],
+            )
+            return result, result.bytes_read, result.stop_reason
         if definition.reader_id == "structured_additional":
             return reader(context, offset, range_end, byte_budget, definition.family)
         return reader(context, offset, range_end, byte_budget)
+
+    @staticmethod
+    def _candidate_range_end(offset, ranges):
+        for start, end in ranges:
+            if start <= offset < end:
+                return end
+            if start > offset:
+                break
+        return None
 
     def _read_candidate_bytes(self, offset, size, range_end, byte_budget):
         if (size < 0 or offset + size > range_end or size > byte_budget
@@ -764,9 +1000,20 @@ class RawContentCarver:
 
     def _read_candidate_source(self, offset, size):
         """Reuse bytes already read by signature discovery for this candidate."""
+        def read_source(read_offset, read_size):
+            metrics = getattr(self, "_active_iso_bmff_io_metrics", None)
+            if metrics is not None:
+                metrics["requested"] += int(read_size)
+                metrics["operations"] += 1
+                metrics["max_request"] = max(metrics["max_request"], int(read_size))
+            result = self.disk.read_at(read_offset, read_size)
+            if metrics is not None:
+                metrics["returned"] += len(result)
+            return result
+
         window = getattr(self, "_candidate_scan_window", None)
         if window is None or size <= 0:
-            return self.disk.read_at(offset, size)
+            return read_source(offset, size)
 
         window_start, window_data = window
         window_end = window_start + len(window_data)
@@ -774,14 +1021,14 @@ class RawContentCarver:
         overlap_start = max(offset, window_start)
         overlap_end = min(read_end, window_end)
         if overlap_start >= overlap_end:
-            return self.disk.read_at(offset, size)
+            return read_source(offset, size)
 
         parts = []
         if offset < overlap_start:
-            parts.append(self.disk.read_at(offset, overlap_start - offset))
+            parts.append(read_source(offset, overlap_start - offset))
         parts.append(window_data[overlap_start - window_start:overlap_end - window_start])
         if overlap_end < read_end:
-            parts.append(self.disk.read_at(overlap_end, read_end - overlap_end))
+            parts.append(read_source(overlap_end, read_end - overlap_end))
         return b"".join(parts)
 
     @staticmethod

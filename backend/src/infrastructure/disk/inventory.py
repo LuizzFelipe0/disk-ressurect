@@ -63,19 +63,21 @@ class DiskInventory:
     def validate_disk(
         self, disk_number, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume=None, content_carving_range_budget_bytes=None,
-        content_carving_range_start_index=0,
+        content_carving_range_start_index=0, cancellation_requested=None,
     ):
         """Read and audit the entire physical disk without modifying its contents."""
         return DiskValidationAuditor(self.enumerator, self.disk_factory).validate(
             int(disk_number), progress_callback, retain_orphans_for_offset,
             orphan_scan_volume, content_carving_range_budget_bytes,
             content_carving_range_start_index=content_carving_range_start_index,
+            cancellation_requested=cancellation_requested,
         )
 
     def validate_disk_with_snapshot(
         self, disk_number, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume=None, content_carving_range_budget_bytes=None,
         validation_snapshot=None, content_carving_range_start_index=0,
+        cancellation_requested=None,
     ):
         """Revalidate metadata while reusing an explicitly historical read snapshot."""
         return DiskValidationAuditor(self.enumerator, self.disk_factory).validate(
@@ -83,12 +85,14 @@ class DiskInventory:
             orphan_scan_volume, content_carving_range_budget_bytes,
             content_carving_range_start_index=content_carving_range_start_index,
             validation_snapshot=validation_snapshot,
+            cancellation_requested=cancellation_requested,
         )
 
     def validate_source(
         self, source, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume=None, content_carving_range_budget_bytes=None,
-        content_carving_range_start_index=0,
+        content_carving_range_start_index=0, validation_snapshot=None,
+        cancellation_requested=None,
     ):
         if self.source_reader_factory is None:
             raise NotImplementedError("Storage source validation is unavailable")
@@ -97,4 +101,6 @@ class DiskInventory:
             retain_orphans_for_offset, orphan_scan_volume,
             content_carving_range_budget_bytes,
             content_carving_range_start_index=content_carving_range_start_index,
+            validation_snapshot=validation_snapshot,
+            cancellation_requested=cancellation_requested,
         )

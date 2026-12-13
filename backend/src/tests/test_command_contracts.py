@@ -110,6 +110,21 @@ class CommandContractTests(unittest.TestCase):
         self.assertEqual(basic.recovery_level, "basic")
         self.assertEqual(intermediate.recovery_level, "intermediate")
         self.assertEqual(advanced.recovery_level, "advanced")
+        authorized_advanced = VolumeSelectionRequestDto.from_payload({
+            "volumeId": "0:4096", "recoveryLevel": "advanced",
+            "authorizeUnknownAllocation": True,
+        })
+        self.assertTrue(authorized_advanced.authorize_unknown_allocation)
+        with self.assertRaisesRegex(ValueError, "requires the advanced recovery level"):
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "recoveryLevel": "intermediate",
+                "authorizeUnknownAllocation": True,
+            })
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            VolumeSelectionRequestDto.from_payload({
+                "volumeId": "0:4096", "recoveryLevel": "advanced",
+                "authorizeUnknownAllocation": "yes",
+            })
         self.assertTrue(VolumeSelectionRequestDto.from_payload({
             "volumeId": "0:4096",
         }).include_orphaned)

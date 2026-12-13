@@ -361,6 +361,55 @@ class CatalogServiceTests(unittest.TestCase):
             snapshot.low_confidence_carving_summary["possiblyReused"]["catalogItemsAdded"], 0,
         )
 
+    def test_allocation_independent_carving_candidates_keep_unknown_status(self):
+        volume = NTFSVolume(3, 1, 0, 16384, 512, 4096, 1024, 0, 0, ())
+        disk = FakeDisk(3)
+        content = jpeg(b"unknown-allocation")
+        disk.data[4096:4096 + len(content)] = content
+
+        snapshot = CatalogBuilder(lambda _number: disk).build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=((4096, 8192),),
+            carving_options=SimpleNamespace(
+                scan_budget_gib=1, max_files=64, max_retained_mib=8,
+                max_candidate_read_mib_per_format=8,
+            ),
+            allocation_status="unknown",
+            reconstruction_ranges=((0, 16384),),
+        )
+
+        candidates = [node for node in snapshot.catalog.nodes.values() if node.candidate]
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("unknown", candidates[0].properties["clusterAllocationStatus"])
+        self.assertEqual("allocation_unknown", snapshot.content_carving_summary["confidence"])
+        progress = snapshot.content_carving_summary["allocationIndependentSearch"]
+        self.assertEqual("window_scanned", progress["status"])
+        self.assertEqual(4096, progress["examinedBytes"])
+        self.assertEqual(4096, progress["windowBytes"])
+
+        not_examined = CatalogBuilder(lambda _number: disk).build(
+            volume,
+            include_orphaned=True,
+            precomputed_orphans={},
+            precomputed_carving_ranges=((4096, 8192),),
+            carving_options=SimpleNamespace(
+                scan_budget_gib=0, max_files=64, max_retained_mib=8,
+                max_candidate_read_mib_per_format=8,
+            ),
+            allocation_status="unknown",
+            reconstruction_ranges=((0, 16384),),
+        )
+        self.assertEqual(
+            "not_examined",
+            not_examined.content_carving_summary["allocationIndependentSearch"]["status"],
+        )
+        self.assertEqual(
+            0,
+            not_examined.content_carving_summary["allocationIndependentSearch"]["examinedBytes"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

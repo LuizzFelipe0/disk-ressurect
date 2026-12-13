@@ -11,6 +11,7 @@ class CarvedCandidateReference:
     extension: str
     size_bytes: int
     sha256: str
+    range_end: int | None = None
 
     def __post_init__(self):
         if self.offset < 0 or self.size_bytes <= 0:
@@ -19,6 +20,10 @@ class CarvedCandidateReference:
             raise ValueError("Candidate extension is invalid")
         if len(self.sha256) != 64 or any(character not in "0123456789abcdef" for character in self.sha256):
             raise ValueError("Candidate digest must be a lowercase SHA-256 hex string")
+        if self.range_end is not None and int(self.range_end) < self.offset + self.size_bytes:
+            raise ValueError("Candidate exceeds its eligible source range")
+        if self.range_end is not None:
+            object.__setattr__(self, "range_end", int(self.range_end))
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,7 @@ class CarvingCheckpoint:
     processed_range_fingerprint: str = ""
     png_signature_offsets: tuple[int, ...] = ()
     png_signature_set_truncated: bool = False
+    candidate_range_fingerprint: str = ""
 
     def __post_init__(self):
         if len(self.range_fingerprint) != 64 or any(
@@ -56,6 +62,13 @@ class CarvingCheckpoint:
             )
         ):
             raise ValueError("Processed range fingerprint must be a lowercase SHA-256 hex string")
+        if self.candidate_range_fingerprint and (
+            len(self.candidate_range_fingerprint) != 64 or any(
+                character not in "0123456789abcdef"
+                for character in self.candidate_range_fingerprint
+            )
+        ):
+            raise ValueError("Candidate range fingerprint must be a lowercase SHA-256 hex string")
         if self.range_index < 0 or self.next_offset < 0 or self.disk_size <= 0:
             raise ValueError("Carving checkpoint position is invalid")
         if self.bytes_per_sector <= 0 or self.bytes_scanned < 0:

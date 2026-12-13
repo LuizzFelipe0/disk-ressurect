@@ -43,7 +43,7 @@ class _CompactContentRecord:
         "data_attribute_flags", "data_unsupported_reason",
         "is_metadata_consistent", "data_extent_resolution",
         "data_extent_count", "data_extent_resolution_reason",
-        "raw_source_ranges",
+        "raw_source_ranges", "raw_candidate_range_end",
         "fragment_source_ranges", "fragment_eligible_ranges",
         "fragment_search_id", "fragment_reconstruction_evidence",
     )
@@ -55,6 +55,7 @@ class _CompactContentRecord:
             tuple(int(value) for value in item)
             for item in (getattr(record, "raw_source_ranges", ()) or ())
         )
+        self.raw_candidate_range_end = getattr(record, "raw_candidate_range_end", None)
         resident_data = getattr(record, "resident_data", None)
         if self.raw_source_ranges:
             resident_data = None

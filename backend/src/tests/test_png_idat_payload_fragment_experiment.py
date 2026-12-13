@@ -29,6 +29,7 @@ from infrastructure.carving.png_idat_payload_fragment_reconstructor import (
     PNGIDATPayloadFragmentReconstructor,
     PNGIDATPayloadSearchLimits as Limits,
 )
+from infrastructure.filesystems.ntfs.catalog_png import reconstruct_png_payload_fragments
 from infrastructure.recovery.png_fragment_content_reader import PNGFragmentContentReferenceReader
 from infrastructure.disk.output_safety import OutputSafetyGuard
 from modules.catalog.entities import CatalogNode, RecoveryCatalog, RecoveryCatalogSnapshot
@@ -318,6 +319,23 @@ class PNGIDATPayloadFragmentExperimentTests(unittest.TestCase):
         self.assertEqual("cancelled", result["stopReason"])
         self.assertEqual("cancelled", result["classification"])
         self.assertEqual(0, result["catalogCandidatesAdded"])
+
+    def test_incomplete_window_is_not_reported_as_a_completed_payload_search(self):
+        partial = reconstruct_png_payload_fragments(
+            None, None, (), (), volume_start=0, volume_end=4096,
+            cluster_size=CLUSTER, source=None, volume=None, source_id="synthetic",
+            source_resolver=None, ranges_complete=False,
+        )
+        self.assertEqual("signature_discovery_incomplete", partial["stopReason"])
+        self.assertEqual("inconclusive_search", partial["classification"])
+
+        cancelled = reconstruct_png_payload_fragments(
+            None, None, (), (), volume_start=0, volume_end=4096,
+            cluster_size=CLUSTER, source=None, volume=None, source_id="synthetic",
+            source_resolver=None, ranges_complete=False, cancelled=lambda: True,
+        )
+        self.assertEqual("cancelled", cancelled["stopReason"])
+        self.assertEqual("cancelled", cancelled["classification"])
 
     def test_second_fragment_distance_is_discovered_without_oracle_offsets(self):
         fixture = _fragmented_fixture(tail_cluster=24)

@@ -23,6 +23,7 @@ export function useCatalogBuild(
     carvingOptions?: CarvingOptions,
     forceFreshValidation = false,
     recoveryLevel?: RecoveryLevel,
+    authorizeUnknownAllocation = false,
   ): Promise<boolean> => {
     if (!selectedVolumeId || recoveryCommandInFlight.current) return false;
     recoveryCommandInFlight.current = true;
@@ -55,6 +56,7 @@ export function useCatalogBuild(
       const result = recoveryLevel
         ? await recoveryService.scanCatalog(
           selectedVolumeId, false, undefined, true, operationId, recoveryLevel,
+          authorizeUnknownAllocation,
         )
         : includeOrphaned
         ? await recoveryService.scanCatalog(

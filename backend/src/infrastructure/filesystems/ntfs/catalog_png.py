@@ -16,6 +16,7 @@ RESOURCE_STOPS = frozenset({
 def reconstruct_png_window(
     disk, candidate_catalog, carving, ranges, *, ranges_truncated,
     volume_start, volume_end, cluster_size, progress, retained_png_fragment_candidates,
+    allocation_status="free",
 ):
     signature_offsets = carving.png_signature_offsets
     from infrastructure.carving.png_idat_fragment_reconstructor import (
@@ -55,7 +56,7 @@ def reconstruct_png_window(
     candidate_catalog.add(
         reconstruction.candidates,
         ("Lost_Files_DeepScan", "PNGFragmentHypotheses"),
-        allocation_status="free",
+        allocation_status=allocation_status,
     )
     if reconstruction.stop_reason == "search_exhausted":
         reconstruction_outcomes = tuple(
@@ -192,6 +193,7 @@ def reconstruct_png_payload_fragments(
     disk, candidate_catalog, signature_offsets, ranges, *,
     volume_start, volume_end, cluster_size, source, volume, source_id,
     source_resolver, ranges_complete, cancelled=None,
+    allocation_status="free",
 ):
     """Run the accepted, single-cut PNG payload search on trusted scan ranges."""
     from dataclasses import asdict
@@ -225,6 +227,9 @@ def reconstruct_png_payload_fragments(
         ),
         "integrity": "unknown_without_independent_original_hash",
     }
+    if cancelled is not None and cancelled():
+        summary.update(status="stopped", classification="cancelled", stopReason="cancelled")
+        return summary
     if not ranges_complete:
         return summary
     summary["stopReason"] = "no_png_signatures" if not signature_offsets else "search_pending"
@@ -281,7 +286,7 @@ def reconstruct_png_payload_fragments(
     candidates_added = candidate_catalog.add(
         accepted,
         ("Lost_Files_DeepScan", "PNGFragmentHypotheses"),
-        allocation_status="free",
+        allocation_status=allocation_status,
     )
     summary.update({
         "status": "complete" if result.stop_reason == "search_exhausted" else "stopped",

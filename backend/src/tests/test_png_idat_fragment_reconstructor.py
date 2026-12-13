@@ -562,6 +562,8 @@ class PNGIDATFragmentReconstructorTests(unittest.TestCase):
             precomputed_orphans={},
             precomputed_carving_ranges=((0, len(data)),),
             carving_options=CarvingOptionsDto(enable_png_fragment_reconstruction=True),
+            allocation_status="unknown",
+            reconstruction_ranges=((0, len(data)),),
         )
         hypotheses = [
             node for node in snapshot.catalog.nodes.values()
@@ -570,6 +572,7 @@ class PNGIDATFragmentReconstructorTests(unittest.TestCase):
         self.assertEqual(1, len(hypotheses))
         node = hypotheses[0]
         self.assertEqual("unknown", node.candidate.integrity_state)
+        self.assertEqual("unknown", node.properties["clusterAllocationStatus"])
         self.assertIn("Hypothesis", node.name)
         self.assertEqual("fragment_reconstruction", node.candidate.evidence[0].kind)
         self.assertEqual("fragment_structure_hypothesis", node.properties["contentValidation"])

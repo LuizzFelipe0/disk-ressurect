@@ -77,8 +77,84 @@ class CatalogCoordinationTests(unittest.TestCase):
         summary["candidateLimitReached"] = True
         self.assertEqual("resource_limit", continuation_stop(snapshot, previous, current, 5))
 
+    def test_unknown_allocation_cursor_advances_without_claiming_bitmap_identity(self):
+        page = {
+            "rangeWindowStartIndex": 3, "rangeWindowEndIndex": 4,
+            "nextRangeIndex": 4, "pendingRangeCount": 12,
+            "collectionScopeComplete": True, "truncated": False,
+            "byteLimitReached": False,
+        }
+        summary = {
+            "bytesScanned": 8 * 1024 * 1024,
+            "rangeBytesRetained": 8 * 1024 * 1024,
+            "stopReason": "advanced_recovery_pending",
+        }
+        progress = CatalogScanWorkflow._next_raw_range_progress(
+            "unknown-scope", {"nextRangeIndex": 3}, page, summary, None,
+            allocation_identity="unknown_allocation",
+        )
+        self.assertEqual("unknown_allocation", progress["allocationIdentity"])
+        self.assertNotIn("bitmapSha256", progress)
+        self.assertEqual(4, progress["nextRangeIndex"])
+        snapshot = SimpleNamespace(content_carving_summary={
+            "stopReason": "advanced_recovery_pending",
+            "rangePage": page,
+        })
+        self.assertIsNone(continuation_stop(snapshot, {"nextRangeIndex": 3}, progress, 3))
+
+    def test_unknown_allocation_resumed_page_uses_cumulative_scan_coverage(self):
+        page = {
+            "rangeWindowStartIndex": 3, "rangeWindowEndIndex": 4,
+            "nextRangeIndex": 4, "pendingRangeCount": 2,
+            "collectionScopeComplete": True, "truncated": False,
+            "byteLimitReached": False,
+        }
+        summary = {
+            "bytesScanned": 256,
+            "cumulativeBytesScanned": 256,
+            "rangeBytesRetained": 1024,
+            "rangePage": {"cumulativeBytesScanned": 1024},
+            "stopReason": "advanced_recovery_pending",
+        }
+        progress = CatalogScanWorkflow._next_raw_range_progress(
+            "unknown-scope", {"nextRangeIndex": 3}, page, summary, None,
+            allocation_identity="unknown_allocation",
+        )
+        self.assertEqual(4, progress["nextRangeIndex"])
+        self.assertEqual(2, progress["pendingRangeCount"])
+        self.assertEqual(256, progress["totalScanBytes"])
+
+    def test_unknown_allocation_partial_window_remains_pending_for_resume(self):
+        page = {
+            "rangeWindowStartIndex": 3, "rangeWindowEndIndex": 4,
+            "nextRangeIndex": 4, "pendingRangeCount": 2,
+            "collectionScopeComplete": True, "truncated": False,
+            "byteLimitReached": False,
+        }
+        summary = {
+            "bytesScanned": 512,
+            "rangeBytesRetained": 1024,
+            "rangePage": {"cumulativeBytesScanned": 512},
+            "scanLimitReached": True,
+            "stopReason": "resource_limit",
+        }
+        progress = CatalogScanWorkflow._next_raw_range_progress(
+            "unknown-scope", {"nextRangeIndex": 3}, page, summary, None,
+            allocation_identity="unknown_allocation",
+        )
+        self.assertEqual(3, progress["nextRangeIndex"])
+        self.assertEqual(3, progress["pendingRangeCount"])
+
     def test_page_charges_preserve_baseline_and_shared_jpeg_usage(self):
-        usage = initial_budget({"totalScanBytes": 12})
+        usage = initial_budget({
+            "totalScanBytes": 12,
+            "jpegBudget": {
+                "jpegWorkUnits": 7,
+                "jpegSourceBytes": 1024,
+                "jpegSignatureOffsets": [16, 32],
+                "jpegEligibleRanges": [[0, 64]],
+            },
+        })
         usage["jpegWorkUnits"] = 7
         charge_page(usage, {"bytesScanned": 4, "candidateBytesRead": 3})
         charge_page(usage, {"bytesScanned": -1, "candidateRestoreBytesRead": 2})
@@ -86,6 +162,78 @@ class CatalogCoordinationTests(unittest.TestCase):
             usage["scanBaseline"], usage["scanThisOperation"], usage["candidateThisOperation"],
             usage["restoreThisOperation"], usage["jpegWorkUnits"],
         ))
+        self.assertEqual(1024, usage["jpegSourceBytes"])
+        self.assertEqual({16, 32}, usage["jpegSignatureOffsets"])
+        self.assertEqual({(0, 64)}, usage["jpegEligibleRanges"])
+
+    def test_png_search_budget_does_not_stop_remaining_physical_pages(self):
+        snapshot = SimpleNamespace(content_carving_summary={
+            "stopReason": "advanced_recovery_pending",
+            "rangePage": {"pendingRangeCount": 2, "collectionScopeComplete": True},
+            "pngFragmentReconstruction": {"stopReason": "combination_limit"},
+        })
+        previous = {"nextRangeIndex": 1}
+        current = {"nextRangeIndex": 2, "pendingRangeCount": 2}
+        self.assertIsNone(continuation_stop(snapshot, previous, current, 1))
+
+    def test_jpeg_identity_change_stops_continuation_but_format_budget_does_not(self):
+        previous = {"nextRangeIndex": 1}
+        current = {"nextRangeIndex": 2, "pendingRangeCount": 1}
+        snapshot = SimpleNamespace(content_carving_summary={
+            "rangePage": {"pendingRangeCount": 1, "collectionScopeComplete": True},
+            "jpegFragmentReconstruction": {"stopReason": "combination_limit"},
+        })
+        self.assertIsNone(continuation_stop(snapshot, previous, current, 1))
+        snapshot.content_carving_summary["jpegFragmentReconstruction"][
+            "stopReason"
+        ] = "source_identity_changed"
+        self.assertEqual("source_changed", continuation_stop(
+            snapshot, previous, current, 1,
+        ))
+
+    def test_jpeg_budget_checkpoint_restores_counters_and_cross_page_inputs(self):
+        usage = initial_budget({
+            "jpegBudget": {
+                "jpegSignaturesSeen": 2,
+                "jpegWorkUnits": 19,
+                "jpegSourceBytes": 4096,
+                "jpegStopReason": "pending",
+                "jpegSignatureHistoryComplete": True,
+                "jpegSignatureOffsets": [10, 20],
+                "jpegEligibleRanges": [[0, 4096], [8192, 12288]],
+            },
+        })
+        checkpoint = CatalogScanWorkflow._persist_jpeg_budget(usage)
+        resumed = initial_budget({"jpegBudget": checkpoint})
+        self.assertEqual(19, resumed["jpegWorkUnits"])
+        self.assertEqual(4096, resumed["jpegSourceBytes"])
+        self.assertEqual({10, 20}, resumed["jpegSignatureOffsets"])
+        self.assertEqual({(0, 4096), (8192, 12288)}, resumed["jpegEligibleRanges"])
+
+    def test_incomplete_range_progress_retains_small_clean_validation_snapshot(self):
+        page = {
+            "rangeWindowStartIndex": 0,
+            "rangeWindowEndIndex": 1,
+            "nextRangeIndex": 1,
+            "pendingRangeCount": 1,
+            "collectionScopeComplete": True,
+        }
+        summary = {
+            "bytesScanned": 512,
+            "rangeBytesRetained": 512,
+            "rangePage": page,
+            "stopReason": "scope_complete",
+        }
+        snapshot = {
+            "version": 1, "diskSize": 4096, "issues": [],
+            "intervals": [[0, 4096]],
+        }
+        progress = CatalogScanWorkflow._next_raw_range_progress(
+            "unknown-scope", None, page, summary, None,
+            allocation_identity="unknown_allocation",
+            validation_scan_snapshot=snapshot,
+        )
+        self.assertEqual(snapshot, progress["validationScanSnapshot"])
 
     def test_stale_jpeg_discards_cached_page_before_png_accounting_is_published(self):
         builder, session = Mock(), Mock()

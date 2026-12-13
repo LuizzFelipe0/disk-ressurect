@@ -46,6 +46,7 @@ export interface ExpandedDiscoveryResult {
   uniqueSourceBytes: number; scanBytes: number;
   candidateValidationBytes: number; peakCandidateBufferBytes: number;
   pendingRangeBytes: number; elapsedSeconds: number;
+  scanElapsedSeconds?: number; preparationElapsedSeconds?: number;
 }
 
 export interface PartialExportResult {
@@ -173,7 +174,7 @@ export interface JPEGFragmentReconstructionSummary {
   integrity: "unknown";
   historicalAttribution: "unknown";
   limits: Record<string, number>;
-  thumbnailOutcomes: Array<{
+  thumbnailOutcomes?: Array<{
     parentOffset: number;
     status: string;
     reason: string;
@@ -198,7 +199,7 @@ export interface CatalogNode {
   isOrphaned?: boolean;
   isContentCarved?: boolean;
   contentValidation?: "signature_match" | "signature_mismatch" | "format_structure_match" | "fragment_structure_hypothesis" | "unavailable" | "incomplete_metadata" | "invalid_size" | "unsupported";
-  clusterAllocationStatus?: "free" | "allocated" | "mixed" | "partially_observed" | "unavailable" | "no_non_sparse_runs" | "bitmap_unobserved" | "possibly_reused";
+  clusterAllocationStatus?: "free" | "allocated" | "mixed" | "unknown" | "partially_observed" | "unavailable" | "no_non_sparse_runs" | "bitmap_unobserved" | "possibly_reused";
   metadataConsistent?: boolean;
   recoverySource?: "recycle_bin" | string;
   originalPath?: string;
@@ -245,6 +246,23 @@ export interface ContentCarvingSummary {
     stopReason: string;
     pendingRangeCount: number;
     maxPasses: number;
+  };
+  allocationIndependentSearch?: {
+    status: "window_scanned" | "partial_window" | "not_examined";
+    allocationEvidence: "unknown";
+    windowStartIndex: number;
+    windowEndIndex: number;
+    windowBytes: number;
+    examinedBytes: number;
+    totalExaminedBytes?: number;
+    authorizedBytes?: number;
+    scanBudgetBytes?: number;
+    remainingAuthorizedBytes?: number;
+    pendingWindowCount: number;
+    stopReason: string;
+    continuationSupported: boolean;
+    candidateScope: "signatures_in_window_continuations_across_volume";
+    historicalIntegrity: "unknown";
   };
   stopReason?: string;
   rangePage?: {
@@ -408,6 +426,7 @@ export interface DesktopApi {
     forceFreshValidation?: boolean,
     operationId?: string,
     recoveryLevel?: RecoveryLevel,
+    authorizeUnknownAllocation?: boolean,
   ): Promise<CatalogInfo>;
   expandedDiscovery(volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult>;
   exportPartial(nodeId: string, outputDirectory: string, operationId?: string): Promise<PartialExportResult>;

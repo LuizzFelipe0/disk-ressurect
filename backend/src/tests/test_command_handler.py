@@ -96,7 +96,7 @@ class FakeCatalogService:
               carving_ranges_truncated=False, precomputed_uncertain_carving_ranges=None,
               uncertain_carving_ranges_truncated=None, carving_options=None,
               carving_checkpoint=None, carving_checkpoint_callback=None,
-              cancellation_requested=None):
+              cancellation_requested=None, **_extended_options):
         self.include_orphaned = include_orphaned
         self.carving_options = carving_options
         self.carving_checkpoint = carving_checkpoint
@@ -374,7 +374,8 @@ class RecoveryCommandHandlerTests(unittest.TestCase):
                       precomputed_orphans=None, precomputed_carving_ranges=None,
                       carving_ranges_truncated=False, precomputed_uncertain_carving_ranges=None,
                       uncertain_carving_ranges_truncated=None, carving_options=None,
-                      carving_checkpoint=None, carving_checkpoint_callback=None):
+                      carving_checkpoint=None, carving_checkpoint_callback=None,
+                      **_extended_options):
                 order.append("catalog")
                 if phase_callback:
                     phase_callback("linking", 1, 1)

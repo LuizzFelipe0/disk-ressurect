@@ -327,6 +327,7 @@ describe("useRecoveryController backend lifecycle", () => {
 
     expect(scanCatalog).toHaveBeenCalledWith(
       "1:4096", false, undefined, true, expect.any(String), "advanced",
+      false,
     );
   });
 

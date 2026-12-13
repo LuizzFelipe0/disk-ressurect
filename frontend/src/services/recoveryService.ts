@@ -29,8 +29,10 @@ export const recoveryService = {
   scanCatalog: (
     volumeId: string, includeOrphaned = false, carvingOptions?: CarvingOptions,
     forceFreshValidation = false, operationId?: string, recoveryLevel?: RecoveryLevel,
+    authorizeUnknownAllocation = false,
   ): Promise<CatalogInfo> => getApi().scanCatalog(
-    volumeId, includeOrphaned, carvingOptions, forceFreshValidation, operationId, recoveryLevel,
+    volumeId, includeOrphaned, carvingOptions, forceFreshValidation, operationId,
+    recoveryLevel, authorizeUnknownAllocation,
   ),
   expandedDiscovery: (volumeId: string, authorizeUnknownAllocation: true, operationId?: string): Promise<ExpandedDiscoveryResult> =>
     getApi().expandedDiscovery(volumeId, authorizeUnknownAllocation, operationId),

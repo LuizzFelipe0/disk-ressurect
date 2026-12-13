@@ -83,6 +83,19 @@ const { recovery, treeRenderCount } = vi.hoisted(() => ({
           observedRangeCount: 3, retainedRangeCount: 1, pendingRangeCount: 2,
           collectionScopeComplete: false, scanScopeComplete: true, byteLimitReached: false,
         },
+        allocationIndependentSearch: {
+          status: "partial_window",
+          allocationEvidence: "unknown",
+          windowStartIndex: 2,
+          windowEndIndex: 3,
+          windowBytes: 1024,
+          examinedBytes: 512,
+          pendingWindowCount: 7,
+          stopReason: "scan_budget",
+          continuationSupported: true,
+          candidateScope: "signatures_in_window_continuations_across_volume",
+          historicalIntegrity: "unknown",
+        },
         pngFragmentReconstruction: {
           enabled: true,
           strategy: "aligned_complete_idat_chunks",
@@ -556,7 +569,47 @@ describe("RecoveryPage audit details", () => {
     fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
     fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
 
-    expect(recovery.buildCatalog).toHaveBeenCalledWith(false, undefined, true, "advanced");
+    expect(recovery.buildCatalog).toHaveBeenCalledWith(false, undefined, true, "advanced", false);
+  });
+
+  it("requires explicit consent before Advanced searches unknown allocation", async () => {
+    renderRecoveryPage();
+    goToScan();
+    fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
+    const consent = screen.getByRole("checkbox", { name: /arquivos atuais/ });
+    fireEvent.click(consent);
+    fireEvent.click(screen.getByRole("button", { name: "Iniciar varredura" }));
+
+    await waitFor(() => expect(recovery.buildCatalog).toHaveBeenCalledWith(
+      false, undefined, true, "advanced", true,
+    ));
+  });
+
+  it("clears unknown-allocation consent when the selected recovery level changes", () => {
+    renderRecoveryPage();
+    goToScan();
+    fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
+    const consent = screen.getByRole("checkbox", { name: /arquivos atuais/ });
+    fireEvent.click(consent);
+    fireEvent.click(screen.getByRole("radio", { name: /Intermediário/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
+    expect((screen.getByRole("checkbox", {
+      name: /arquivos atuais/,
+    }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("clears unknown-allocation consent when the selected volume changes", async () => {
+    const selectedVolumeId = recovery.selectedVolumeId;
+    const { router } = renderRecoveryPage();
+    goToScan();
+    fireEvent.click(screen.getByRole("radio", { name: /Avançado/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /arquivos atuais/ }));
+    recovery.selectedVolumeId = "different-volume" as never;
+    await router.navigate("/recovery?volume=changed");
+    await waitFor(() => expect((screen.getByRole("checkbox", {
+      name: /arquivos atuais/,
+    }) as HTMLInputElement).checked).toBe(false));
+    recovery.selectedVolumeId = selectedVolumeId;
   });
 
   it("shows JPEG ambiguity, resource counts and integrity limits from the backend summary", () => {
@@ -597,6 +650,42 @@ describe("RecoveryPage audit details", () => {
     expect(screen.getByText(/não comprova a identidade histórica/i)).toBeTruthy();
   });
 
+  it("renders older JPEG summaries without thumbnail outcomes", () => {
+    recovery.catalog.contentCarving.jpegFragmentReconstruction = {
+      enabled: true,
+      status: "complete",
+      classification: "no_hypothesis",
+      stopReason: "search_exhausted",
+      scopeComplete: true,
+      signatureDiscoveryComplete: true,
+      eligibleSignatures: 0,
+      signaturesExamined: 0,
+      unexaminedSignatures: 0,
+      twoExtentHypotheses: 0,
+      threeExtentHypotheses: 0,
+      unsupportedCandidates: 0,
+      structuralHypotheses: 0,
+      catalogCandidatesAdded: 0,
+      bytesRead: 0,
+      readOperations: 0,
+      candidateWorkUnits: 0,
+      elapsedSeconds: 0,
+      retainedBytesEstimate: 0,
+      retainedMemoryDefinition: "legacy summary",
+      integrity: "unknown",
+      historicalAttribution: "unknown",
+      limits: {},
+    };
+    renderRecoveryPage();
+    goToCatalog();
+    fireEvent.click(screen.getByRole("button", { name: "Detalhes da auditoria do disco" }));
+
+    const status = within(screen.getByRole("region", { name: "Resumo da reconstrução JPEG" }))
+      .getByRole("status");
+    expect(status.textContent).toContain("no_hypothesis");
+    expect(status.textContent).toContain("— miniatura(s) EXIF");
+  });
+
   it("does not expose partial PNG recovery controls or results", () => {
     renderRecoveryPage();
     goToScan();
@@ -615,7 +704,7 @@ describe("RecoveryPage audit details", () => {
     const run = screen.getByRole("button", { name: "Executar descoberta limitada" });
     expect((run as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("checkbox", {
-      name: "Entendo que a busca pode examinar dados de arquivos atuais.",
+      name: /Autorizo a busca limitada de dados desconhecidos neste volume/,
     }));
     fireEvent.click(run);
     expect(recovery.runExpandedDiscovery).toHaveBeenCalledWith(true);
@@ -686,8 +775,9 @@ describe("RecoveryPage audit details", () => {
     expect(within(dialog).getByText(/A auditoria do disco inteiro é inconclusiva/)).toBeTruthy();
     expect(within(dialog).getByText(/Registros órfãos por status de alocação/)).toBeTruthy();
     expect(within(dialog).getByText(/O carving encontrou/)).toBeTruthy();
-    expect(within(dialog).getByText(/examinou 1 de 3 faixas elegíveis; 2 continuam pendentes/)).toBeTruthy();
-    expect(within(dialog).getByText(/escopo da busca está incompleto/)).toBeTruthy();
+    expect(within(dialog).queryByText(/faixas elegíveis/)).toBeNull();
+    expect(within(dialog).getByText(/Janela de alocação desconhecida 3–3: janela examinada parcialmente \(512 de 1\.024 bytes nesta janela\); 512 de 1\.024 bytes autorizados examinados \(orçamento de varredura: 1\.024\); restam 7 janela\(s\)/)).toBeTruthy();
+    expect(within(dialog).queryByText(/faixas elegíveis/)).toBeNull();
     expect(within(dialog).getByText(/\.jpg: 0 candidato\(s\) encontrado\(s\), 12 candidato\(s\) examinado\(s\)/)).toBeTruthy();
     expect(within(dialog).getByText(/Limites atingidos neste formato: leitura de candidatos/)).toBeTruthy();
     expect(within(dialog).getByRole("heading", { name: "Resumo da reconstrução PNG" })).toBeTruthy();

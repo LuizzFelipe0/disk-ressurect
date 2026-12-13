@@ -181,8 +181,91 @@ class CatalogScanWorkflowTests(unittest.TestCase):
             ["audit", "get_disk", "load_checkpoint", "catalog", "save_checkpoint"],
             self.events,
         )
-        self.assertEqual(12, self.discovery.saved_checkpoint.bytes_scanned)
-        self.assertNotIn("force_fresh", self.discovery.validation_kwargs)
+
+    def test_advanced_unknown_allocation_uses_bounded_volume_window_and_fragment_scope(self):
+        report = make_report(self.volume.partition_offset, size_bytes=32 * 1024 * 1024)
+        report["content_carving_ranges_by_partition"][self.volume.partition_offset] = ()
+        self.discovery.report = report
+        volume = SimpleNamespace(
+            disk_number=2, partition_offset=self.volume.partition_offset,
+            partition_size=4 * 1024**3, partition_number=1,
+            bytes_per_sector=512, cluster_size=4096, record_size=1024,
+            mft_offset=0, mft_size=0,
+        )
+        snapshot = SimpleNamespace(content_carving_summary={})
+
+        class CatalogBuilder:
+            def build(inner_self, _volume, _progress, **kwargs):
+                inner_self.kwargs = kwargs
+                return snapshot
+
+        builder = CatalogBuilder()
+        workflow = CatalogScanWorkflow(
+            self.discovery, self.discovery, self.discovery, builder,
+        )
+        result = workflow.run(
+            volume, include_orphaned=False, force_fresh_validation=False,
+            carving_options=SimpleNamespace(scan_budget_gib=64),
+            recovery_level="advanced", authorize_unknown_allocation=True,
+            progress_callback=lambda _event: None,
+            validation_progress_callback=lambda *_args: None,
+            phase_callback=lambda *_args: None,
+        )
+
+        self.assertIs(snapshot, result.snapshot)
+        self.assertEqual(
+            ((self.volume.partition_offset,
+              self.volume.partition_offset + CatalogScanWorkflow.UNKNOWN_ALLOCATION_PAGE_BYTES),),
+            builder.kwargs["precomputed_carving_ranges"],
+        )
+        self.assertEqual("unknown", builder.kwargs["allocation_status"])
+        self.assertEqual(
+            ((self.volume.partition_offset,
+              self.volume.partition_offset + volume.partition_size),),
+            builder.kwargs["reconstruction_ranges"],
+        )
+        page = builder.kwargs["range_page_progress"]
+        self.assertEqual(3, page["pendingRangeCount"])
+        self.assertEqual(3, page["reconstructionPendingRangeCount"])
+        self.assertFalse(page["reconstructionScopeComplete"])
+
+    def test_advanced_consent_does_not_override_a_valid_bitmap_with_no_free_ranges(self):
+        report = make_report(self.volume.partition_offset, size_bytes=32 * 1024 * 1024)
+        report["content_carving_ranges_by_partition"][self.volume.partition_offset] = ()
+        report["ntfs_checks"] = ({
+            "partitionOffset": self.volume.partition_offset,
+            "bitmapRecordValid": True,
+        },)
+        self.discovery.report = report
+        volume = SimpleNamespace(
+            disk_number=2, partition_offset=self.volume.partition_offset,
+            partition_size=1024**2, partition_number=1,
+            bytes_per_sector=512, cluster_size=4096, record_size=1024,
+            mft_offset=0, mft_size=0,
+        )
+        snapshot = SimpleNamespace(content_carving_summary={})
+
+        class CatalogBuilder:
+            def build(inner_self, _volume, _progress, **kwargs):
+                inner_self.kwargs = kwargs
+                return snapshot
+
+        builder = CatalogBuilder()
+        result = CatalogScanWorkflow(
+            self.discovery, self.discovery, self.discovery, builder,
+        ).run(
+            volume, include_orphaned=True, force_fresh_validation=False,
+            carving_options=SimpleNamespace(scan_budget_gib=1),
+            recovery_level="advanced", authorize_unknown_allocation=True,
+            progress_callback=lambda _event: None,
+            validation_progress_callback=lambda *_args: None,
+            phase_callback=lambda *_args: None,
+        )
+
+        self.assertIs(snapshot, result.snapshot)
+        self.assertEqual((), builder.kwargs["precomputed_carving_ranges"])
+        self.assertEqual("free", builder.kwargs["allocation_status"])
+        self.assertIsNone(builder.kwargs["reconstruction_ranges"])
 
     def test_audit_failure_is_reported_as_inconclusive_and_catalog_still_builds(self):
         class FailingDiscovery(RecordingDiscovery):

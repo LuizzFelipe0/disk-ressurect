@@ -231,12 +231,14 @@ class JsonDeepScanRepository:
             "signatureCarryHex": checkpoint.signature_carry.hex(),
             "pngSignatureOffsets": list(checkpoint.png_signature_offsets),
             "pngSignatureSetTruncated": checkpoint.png_signature_set_truncated,
+            "candidateRangeFingerprint": checkpoint.candidate_range_fingerprint,
             "candidates": [
                 {
                     "offset": item.offset,
                     "extension": item.extension,
                     "sizeBytes": item.size_bytes,
                     "sha256": item.sha256,
+                    **({"rangeEnd": item.range_end} if item.range_end is not None else {}),
                 }
                 for item in checkpoint.candidates
             ],
@@ -258,6 +260,7 @@ class JsonDeepScanRepository:
                 extension=str(item["extension"]),
                 size_bytes=int(item["sizeBytes"]),
                 sha256=str(item["sha256"]),
+                range_end=(int(item["rangeEnd"]) if item.get("rangeEnd") is not None else None),
             ) for item in raw_candidates if isinstance(item, dict))
             if len(candidates) != len(raw_candidates):
                 return None
@@ -276,6 +279,7 @@ class JsonDeepScanRepository:
                     "pngSignatureOffsets", (),
                 )),
                 png_signature_set_truncated=png_signature_set_truncated,
+                candidate_range_fingerprint=str(data.get("candidateRangeFingerprint", "")),
             )
         except (KeyError, TypeError, ValueError):
             return None
