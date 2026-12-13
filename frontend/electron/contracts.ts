@@ -173,7 +173,7 @@ export interface JPEGFragmentReconstructionSummary {
   integrity: "unknown";
   historicalAttribution: "unknown";
   limits: Record<string, number>;
-  thumbnailOutcomes: Array<{
+  thumbnailOutcomes?: Array<{
     parentOffset: number;
     status: string;
     reason: string;

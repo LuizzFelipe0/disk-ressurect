@@ -394,8 +394,10 @@ export const RecoveryPage: React.FC = () => {
               unsupported: contentCarving.jpegFragmentReconstruction.unsupportedCandidates,
               hypotheses: contentCarving.jpegFragmentReconstruction.structuralHypotheses,
               added: contentCarving.jpegFragmentReconstruction.catalogCandidatesAdded,
-              thumbnails: contentCarving.jpegFragmentReconstruction.thumbnailOutcomes
-                .filter((item) => item.status === "extracted").length,
+              thumbnails: Array.isArray(contentCarving.jpegFragmentReconstruction.thumbnailOutcomes)
+                ? contentCarving.jpegFragmentReconstruction.thumbnailOutcomes
+                  .filter((item) => item.status === "extracted").length
+                : "—",
               bytes: contentCarving.jpegFragmentReconstruction.bytesRead.toLocaleString(language),
               reads: contentCarving.jpegFragmentReconstruction.readOperations,
               work: contentCarving.jpegFragmentReconstruction.candidateWorkUnits,

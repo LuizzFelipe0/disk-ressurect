@@ -597,6 +597,42 @@ describe("RecoveryPage audit details", () => {
     expect(screen.getByText(/não comprova a identidade histórica/i)).toBeTruthy();
   });
 
+  it("renders older JPEG summaries without thumbnail outcomes", () => {
+    recovery.catalog.contentCarving.jpegFragmentReconstruction = {
+      enabled: true,
+      status: "complete",
+      classification: "no_hypothesis",
+      stopReason: "search_exhausted",
+      scopeComplete: true,
+      signatureDiscoveryComplete: true,
+      eligibleSignatures: 0,
+      signaturesExamined: 0,
+      unexaminedSignatures: 0,
+      twoExtentHypotheses: 0,
+      threeExtentHypotheses: 0,
+      unsupportedCandidates: 0,
+      structuralHypotheses: 0,
+      catalogCandidatesAdded: 0,
+      bytesRead: 0,
+      readOperations: 0,
+      candidateWorkUnits: 0,
+      elapsedSeconds: 0,
+      retainedBytesEstimate: 0,
+      retainedMemoryDefinition: "legacy summary",
+      integrity: "unknown",
+      historicalAttribution: "unknown",
+      limits: {},
+    };
+    renderRecoveryPage();
+    goToCatalog();
+    fireEvent.click(screen.getByRole("button", { name: "Detalhes da auditoria do disco" }));
+
+    const status = within(screen.getByRole("region", { name: "Resumo da reconstrução JPEG" }))
+      .getByRole("status");
+    expect(status.textContent).toContain("no_hypothesis");
+    expect(status.textContent).toContain("— miniatura(s) EXIF");
+  });
+
   it("does not expose partial PNG recovery controls or results", () => {
     renderRecoveryPage();
     goToScan();
