@@ -427,6 +427,31 @@ class DiskValidationAuditorTests(unittest.TestCase):
         self.assertIn("does not prove", dto["interpretation"])
         self.assertTrue(opened[0].closed)
 
+    def test_cancellation_during_preparation_stops_between_full_disk_reads(self):
+        disk_info = PhysicalDisk(2, "Synthetic cancellation source", 4096, "cancel-serial")
+        opened = []
+        cancellation_requested = False
+
+        def on_progress(*_args):
+            nonlocal cancellation_requested
+            cancellation_requested = True
+
+        def disk_factory(_number):
+            disk = FakeDisk(bytes(4096))
+            opened.append(disk)
+            return disk
+
+        report = DiskValidationAuditor(
+            FakeEnumerator([disk_info]), disk_factory, chunk_size=1024,
+        ).validate(
+            2, progress_callback=on_progress,
+            cancellation_requested=lambda: cancellation_requested,
+        )
+
+        self.assertTrue(report["cancelled"])
+        self.assertEqual([(0, 1024)], opened[0].reads)
+        self.assertTrue(opened[0].closed)
+
     def test_reuses_cached_coverage_but_labels_it_historical_and_inconclusive(self):
         disk_info = PhysicalDisk(0, "Cache test", 4096, "cache-serial")
         opened = []

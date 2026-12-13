@@ -61,6 +61,7 @@ class ContentCarveResult:
     png_signature_set_truncated: bool = False
     jpeg_signature_offsets: tuple[int, ...] = ()
     jpeg_signature_set_truncated: bool = False
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,7 @@ class RawContentCarver:
         collect_png_signatures: bool = False,
         collect_jpeg_signatures: bool = False,
         defer_png_signature_scan: bool = False,
+        cancellation_requested: Callable[[], bool] | None = None,
     ) -> ContentCarveResult:
         """Scan half-open physical disk intervals and return validated files.
 
@@ -245,6 +247,7 @@ class RawContentCarver:
         decoded_size_limits_by_extension = {extension: False for extension, _ in self.FORMAT_SIGNATURES}
 
         stop_scan = False
+        cancelled = False
         cursor_checkpoint = None
         initial_carry = (
             resume_checkpoint.signature_carry
@@ -278,6 +281,14 @@ class RawContentCarver:
             if cursor >= range_end:
                 continue
             while cursor < range_end and completed < self.max_scan_bytes:
+                if cancellation_requested is not None and cancellation_requested():
+                    cursor_checkpoint = make_checkpoint(
+                        merged_ranges, index, cursor, carry, range_fingerprint, scan_profile,
+                        disk_size, bytes_per_sector, cumulative_bytes_scanned + completed, files,
+                    )
+                    cancelled = True
+                    stop_scan = True
+                    break
                 request_size = min(self.chunk_size, range_end - cursor,
                                    self.max_scan_bytes - completed)
                 if request_size <= 0:
@@ -532,6 +543,7 @@ class RawContentCarver:
             png_signature_set_truncated,
             tuple(sorted(jpeg_signature_offsets)),
             jpeg_signature_set_truncated,
+            cancelled,
         )
 
     def _restore_candidates(self, references, ranges, retained_candidate_data=None,

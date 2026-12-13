@@ -15,6 +15,7 @@ class ValidationService:
         self, disk_number: int, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume: NTFSVolume | None = None, content_carving_range_budget_bytes=None,
         force_fresh=False, content_carving_range_start_index=0,
+        cancellation_requested=None,
     ):
         validator = getattr(self.inventory, "validate_disk", None)
         if validator is None:
@@ -39,6 +40,8 @@ class ValidationService:
                 validation_snapshot=snapshot,
                 **({"content_carving_range_start_index": content_carving_range_start_index}
                    if content_carving_range_start_index else {}),
+                **({"cancellation_requested": cancellation_requested}
+                   if cancellation_requested is not None else {}),
             )
             if report.get("validation_snapshot_mismatch"):
                 if invalidator is not None:
@@ -51,6 +54,7 @@ class ValidationService:
                     orphan_scan_volume,
                     content_carving_range_budget_bytes,
                     content_carving_range_start_index,
+                    cancellation_requested,
                 )
         else:
             report = self._validate_fresh(
@@ -61,6 +65,7 @@ class ValidationService:
                 orphan_scan_volume,
                 content_carving_range_budget_bytes,
                 content_carving_range_start_index,
+                cancellation_requested,
             )
 
         snapshot_saver = getattr(self.repository, "save_validation_snapshot", None)
@@ -72,28 +77,42 @@ class ValidationService:
     def validate_source(
         self, source, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume=None, content_carving_range_budget_bytes=None,
-        content_carving_range_start_index=0,
+        content_carving_range_start_index=0, validation_snapshot=None,
+        cancellation_requested=None,
     ):
         validator = getattr(self.inventory, "validate_source", None)
         if validator is None:
             raise NotImplementedError("This inventory does not support source validation")
         kwargs = ({"content_carving_range_start_index": content_carving_range_start_index}
                   if content_carving_range_start_index else {})
-        return validator(
+        if validation_snapshot is not None:
+            kwargs["validation_snapshot"] = validation_snapshot
+        if cancellation_requested is not None:
+            kwargs["cancellation_requested"] = cancellation_requested
+        report = validator(
             source, progress_callback, retain_orphans_for_offset, orphan_scan_volume,
             content_carving_range_budget_bytes, **kwargs,
         )
+        if report.get("validation_snapshot_mismatch") and validation_snapshot is not None:
+            kwargs.pop("validation_snapshot", None)
+            report = validator(
+                source, progress_callback, retain_orphans_for_offset, orphan_scan_volume,
+                content_carving_range_budget_bytes, **kwargs,
+            )
+        return report
 
     @staticmethod
     def _validate_fresh(
         validator, disk_number, progress_callback, retain_orphans_for_offset,
         orphan_scan_volume, content_carving_range_budget_bytes,
-        content_carving_range_start_index=0,
+        content_carving_range_start_index=0, cancellation_requested=None,
     ):
         if retain_orphans_for_offset is None:
             return validator(disk_number, progress_callback)
         kwargs = ({"content_carving_range_start_index": content_carving_range_start_index}
                   if content_carving_range_start_index else {})
+        if cancellation_requested is not None:
+            kwargs["cancellation_requested"] = cancellation_requested
         return validator(
             disk_number, progress_callback, retain_orphans_for_offset, orphan_scan_volume,
             content_carving_range_budget_bytes=content_carving_range_budget_bytes,

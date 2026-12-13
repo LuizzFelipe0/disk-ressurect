@@ -226,8 +226,8 @@ class CatalogScanWorkflowTests(unittest.TestCase):
         )
         page = builder.kwargs["range_page_progress"]
         self.assertEqual(3, page["pendingRangeCount"])
-        self.assertEqual(0, page["reconstructionPendingRangeCount"])
-        self.assertTrue(page["reconstructionScopeComplete"])
+        self.assertEqual(3, page["reconstructionPendingRangeCount"])
+        self.assertFalse(page["reconstructionScopeComplete"])
 
     def test_advanced_consent_does_not_override_a_valid_bitmap_with_no_free_ranges(self):
         report = make_report(self.volume.partition_offset, size_bytes=32 * 1024 * 1024)

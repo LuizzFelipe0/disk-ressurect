@@ -163,6 +163,18 @@ class FakeDisk:
 
 
 class RawContentCarverTests(unittest.TestCase):
+    def test_cancellation_between_scan_chunks_preserves_checkpointed_progress(self):
+        disk = FakeDisk(size=4096)
+        result = RawContentCarver(disk, chunk_size=512).scan(
+            [(0, disk.size)], cancellation_requested=lambda: len(disk.reads) >= 1,
+        )
+
+        self.assertTrue(result.cancelled)
+        self.assertEqual(512, result.bytes_scanned)
+        self.assertEqual([(0, 512)], disk.reads)
+        self.assertIsNotNone(result.checkpoint)
+        self.assertEqual(512, result.checkpoint.next_offset)
+
     def test_carver_output_extensions_are_supported_by_extractor_and_signature_validator(self):
         carved_extensions = {
             extension

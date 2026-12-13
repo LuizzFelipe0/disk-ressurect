@@ -227,6 +227,9 @@ def reconstruct_png_payload_fragments(
         ),
         "integrity": "unknown_without_independent_original_hash",
     }
+    if cancelled is not None and cancelled():
+        summary.update(status="stopped", classification="cancelled", stopReason="cancelled")
+        return summary
     if not ranges_complete:
         return summary
     summary["stopReason"] = "no_png_signatures" if not signature_offsets else "search_pending"

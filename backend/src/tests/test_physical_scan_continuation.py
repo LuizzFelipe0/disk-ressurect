@@ -746,7 +746,7 @@ class PhysicalScanContinuationTests(unittest.TestCase):
                 hashlib.sha256(extracted_path.read_bytes()).hexdigest(),
             )
 
-    def test_one_command_stops_at_four_passes_and_reports_remaining_ranges(self):
+    def test_one_command_advances_all_bounded_pages_and_reports_completion(self):
         ranges = tuple((index * 4096, index * 4096 + 2048) for index in range(6))
         image, _expected = make_image(
             ((128, b"first-page"), (4 * 4096 + 128, b"fifth-range")),
@@ -779,10 +779,10 @@ class PhysicalScanContinuationTests(unittest.TestCase):
                             "payload": payload}, events.append)
         result = events[-1]["payload"]["contentCarving"]["continuation"]
         first_result = first_events[-1]["payload"]["contentCarving"]["continuation"]
-        self.assertEqual(4, first_result["passes"])
-        self.assertEqual("pass_limit", first_result["stopReason"])
-        self.assertEqual(2, result["passes"])
-        self.assertEqual(4, result["maxPasses"])
+        self.assertEqual(6, first_result["passes"])
+        self.assertEqual("scope_complete", first_result["stopReason"])
+        self.assertEqual(1, result["passes"])
+        self.assertEqual(64, result["maxPasses"])
         self.assertEqual(0, result["pendingRangeCount"])
         self.assertEqual("scope_complete", result["stopReason"])
         candidates = [

@@ -462,6 +462,10 @@ def reconstruct_jpeg_candidates(
         summary.update(status="stopped", stopReason="eligible_range_limit")
         usage["jpegStopReason"] = "eligible_range_limit"
         return summary
+    if cancelled is not None and cancelled():
+        usage["jpegStopReason"] = "cancelled"
+        summary.update(status="stopped", classification="cancelled", stopReason="cancelled")
+        return summary
     if (len(eligible_ranges) > JPEGFragmentReconstructor.MAX_ELIGIBLE_RANGES
             or any(start < volume_start or end > volume_end or end <= start
                    for start, end in eligible_ranges)):

@@ -2,7 +2,8 @@
 
 
 def initial_budget(previous_progress):
-    return {
+    previous_jpeg = (previous_progress or {}).get("jpegBudget", {})
+    budget = {
         "scanBaseline": int((previous_progress or {}).get("totalScanBytes", 0)),
         "scanThisOperation": 0,
         "candidateBaseline": int((previous_progress or {}).get(
@@ -24,6 +25,34 @@ def initial_budget(previous_progress):
         "jpegCandidatesAdded": 0,
         "jpegStopReason": "pending",
     }
+    # JPEG inputs and limits are session-scoped just like the physical cursor.
+    # Restore only the bounded fields owned by the JPEG search; never reset them
+    # merely because the owner requests a manual continuation.
+    for key in (
+        "jpegSignaturesSeen", "jpegSignaturesExamined", "jpegWorkUnits",
+        "jpegSourceBytes", "jpegReadOperations", "jpegElapsedSeconds",
+        "jpegRetainedBytes", "jpegHypotheses", "jpegCandidatesAdded",
+        "jpegStopReason", "jpegSignatureDiscoveryTruncated",
+        "jpegSignatureHistoryComplete", "jpegInputStateBytes",
+        "jpegExifParentsExamined", "jpegTwoExtentHypotheses",
+        "jpegThreeExtentHypotheses", "jpegUnsupportedCandidates",
+    ):
+        if key in previous_jpeg:
+            budget[key] = previous_jpeg[key]
+    try:
+        ranges = {
+            (int(item[0]), int(item[1])) for item in previous_jpeg.get("jpegEligibleRanges", ())
+            if len(item) == 2 and 0 <= int(item[0]) < int(item[1])
+        }
+        signatures = {
+            int(item) for item in previous_jpeg.get("jpegSignatureOffsets", ())
+            if int(item) >= 0
+        }
+    except (TypeError, ValueError, IndexError):
+        ranges, signatures = set(), set()
+    budget["jpegEligibleRanges"] = set(sorted(ranges)[:4096])
+    budget["jpegSignatureOffsets"] = set(sorted(signatures)[:4])
+    return budget
 
 
 def charge_page(operation_budget_usage, summary):
@@ -52,6 +81,8 @@ def range_collection_byte_cap_stalled(snapshot):
 def continuation_stop(snapshot, previous_progress, current_progress, start_index):
     """Return None only when another page can advance the cursor."""
     summary = snapshot.content_carving_summary or {}
+    if summary.get("stopReason") == "cancelled":
+        return "cancelled"
     page = summary.get("rangePage") or {}
     actual_start_index = int(page.get("rangeWindowStartIndex", start_index))
     if (previous_progress and current_progress
@@ -65,17 +96,15 @@ def continuation_stop(snapshot, previous_progress, current_progress, start_index
         "pendingRangeCount", page.get("pendingRangeCount", 0),
     ))
     cap_stalled = range_collection_byte_cap_stalled(snapshot)
-    png_stop = str((summary.get("pngFragmentReconstruction") or {}).get(
-        "stopReason", "",
-    ))
-    if png_stop in {
-        "signature_limit", "combination_limit", "read_limit", "time_limit",
-        "memory_limit", "cumulative_combination_limit",
-        "cumulative_time_limit",
-    }:
-        return "resource_limit"
-    if png_stop in {"read_error", "search_error", "range_error"}:
-        return "error"
+    # Per-format reconstruction limits end reconstruction for that format, not
+    # the physical scan. Otherwise an exhausted PNG/JPEG budget would discard
+    # the remaining contiguous-carving coverage from this authorized operation.
+    png_stop = str((summary.get("pngFragmentReconstruction") or {}).get("stopReason", ""))
+    if png_stop in {"cancelled", "source_identity_changed", "source_identity_unavailable_or_changed"}:
+        return "cancelled" if png_stop == "cancelled" else "source_changed"
+    jpeg_stop = str((summary.get("jpegFragmentReconstruction") or {}).get("stopReason", ""))
+    if jpeg_stop in {"cancelled", "source_identity_changed", "source_identity_unavailable_or_changed"}:
+        return "cancelled" if jpeg_stop == "cancelled" else "source_changed"
     if (summary.get("stopReason") == "advanced_recovery_pending"
             and pending <= 0):
         return "advanced_recovery_pending"

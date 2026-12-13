@@ -662,6 +662,7 @@ class CatalogBuilder:
             ranges_truncated=bool(ranges_truncated),
             collect_png_signatures=reconstruction_enabled,
             collect_jpeg_signatures=jpeg_reconstruction_enabled,
+            cancellation_requested=cancellation_requested,
             defer_png_signature_scan=bool(
                 png_recovery_progress is not None
                 and png_recovery_progress.window_signature_count
@@ -786,6 +787,9 @@ class CatalogBuilder:
                     not carving.scan_limit_reached
                     and not carving.png_signature_set_truncated
                     and not ranges_truncated
+                    and bool((range_page_progress or {}).get(
+                        "reconstructionScopeComplete", True,
+                    ))
                     and (carving.checkpoint is None
                          or carving.checkpoint.range_index >= len(ranges))
                 ),
@@ -922,6 +926,8 @@ class CatalogBuilder:
                         and carving.max_total_file_bytes == int(raw_session_retained_byte_limit))),
             ),
         }
+        if carving.cancelled:
+            trusted_summary["stopReason"] = "cancelled"
         if reconstruction_summary is not None:
             trusted_summary["pngFragmentReconstruction"] = reconstruction_summary
         if payload_reconstruction_summary is not None:

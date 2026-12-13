@@ -63,6 +63,7 @@ class DiskReadCoverage:
         self.historical_bytes_read = 0
         self.scanned_at = None
         self.cached_scan_used = False
+        self.cancelled = False
         self.filesystem_signatures = ()
         self.gpt_header_offsets = ()
         self.ntfs_boot_offsets = ()
@@ -111,7 +112,7 @@ class DiskReadCoverage:
 
     def scan_full_disk(
         self, progress_callback=None, *, on_chunk=None, on_gap=None,
-        combined_orphan_scan=False,
+        combined_orphan_scan=False, cancellation_requested=None,
     ):
         disk_size = int(self.disk.size)
         sector_size = int(self.disk.bytes_per_sector)
@@ -162,6 +163,9 @@ class DiskReadCoverage:
             return combined[-(len(marker) + 2):]
 
         while cursor < disk_size:
+            if cancellation_requested is not None and cancellation_requested():
+                self.cancelled = True
+                break
             request = min(self.chunk_size, disk_size - cursor)
             request -= request % sector_size
             if request <= 0:
@@ -178,6 +182,9 @@ class DiskReadCoverage:
             if len(data) < request:
                 remainder = cursor + len(data)
                 while remainder < cursor + request:
+                    if cancellation_requested is not None and cancellation_requested():
+                        self.cancelled = True
+                        break
                     recovery_size = min(sector_size, cursor + request - remainder)
                     try:
                         recovered = self.read_at(remainder, recovery_size)
@@ -196,6 +203,8 @@ class DiskReadCoverage:
                         if on_gap is not None:
                             on_gap(remainder + len(recovered), recovery_size - len(recovered))
                     remainder += recovery_size
+                if self.cancelled:
+                    break
                 cursor += request
             else:
                 cursor += request
@@ -352,6 +361,7 @@ class DiskValidationAuditor:
         self, disk_number, progress_callback=None, retain_orphans_for_offset=None,
         orphan_scan_volume=None, content_carving_range_budget_bytes=None,
         validation_snapshot=None, content_carving_range_start_index=0,
+        cancellation_requested=None,
     ):
         physical_disk = self._find_physical_disk(disk_number)
         if physical_disk is None:
@@ -360,13 +370,19 @@ class DiskValidationAuditor:
         disk = self.disk_factory(int(disk_number))
         can_reuse_snapshot = self._snapshot_matches_disk(validation_snapshot, physical_disk)
         try:
+            if cancellation_requested is not None and cancellation_requested():
+                return {"cancelled": True, "validation_scan_snapshot": validation_snapshot}
             coverage = self._create_coverage(
                 disk, validation_snapshot if can_reuse_snapshot else None,
             )
             orphan_stream = self._create_orphan_stream(
                 disk, orphan_scan_volume, retain_orphans_for_offset,
             )
-            offsets = self._scan_disk(coverage, progress_callback, orphan_stream)
+            offsets = self._scan_disk(
+                coverage, progress_callback, orphan_stream, cancellation_requested,
+            )
+            if coverage.cancelled:
+                return {"cancelled": True, "validation_scan_snapshot": validation_snapshot}
             partition_entries, partition_checks, volumes = self._discover_volumes(
                 coverage, disk, int(disk_number), offsets,
             )
@@ -408,6 +424,7 @@ class DiskValidationAuditor:
         self, source, source_reader_factory, progress_callback=None,
         retain_orphans_for_offset=None, orphan_scan_volume=None,
         content_carving_range_budget_bytes=None, content_carving_range_start_index=0,
+        validation_snapshot=None, cancellation_requested=None,
     ):
         """Run the same full-disk audit against a registered non-physical source."""
         from modules.storage.entities import PhysicalDisk
@@ -427,6 +444,8 @@ class DiskValidationAuditor:
             -1, progress_callback, retain_orphans_for_offset, orphan_scan_volume,
             content_carving_range_budget_bytes,
             content_carving_range_start_index=content_carving_range_start_index,
+            validation_snapshot=validation_snapshot,
+            cancellation_requested=cancellation_requested,
         )
 
     def _find_physical_disk(self, disk_number):
@@ -447,7 +466,7 @@ class DiskValidationAuditor:
         return GhostMFTCarver(disk).stream(volume)
 
     @staticmethod
-    def _scan_disk(coverage, progress_callback, orphan_stream):
+    def _scan_disk(coverage, progress_callback, orphan_stream, cancellation_requested=None):
         if coverage.cached_scan_used:
             return coverage.ntfs_boot_offsets
         return coverage.scan_full_disk(
@@ -455,6 +474,7 @@ class DiskValidationAuditor:
             on_chunk=orphan_stream.feed if orphan_stream is not None else None,
             on_gap=orphan_stream.gap if orphan_stream is not None else None,
             combined_orphan_scan=orphan_stream is not None,
+            cancellation_requested=cancellation_requested,
         )
 
     def _discover_volumes(self, coverage, disk, disk_number, offsets):

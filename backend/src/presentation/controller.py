@@ -182,6 +182,7 @@ class RecoveryCommandHandler:
             return self.source_resolver(volume.disk_number).source_id == expected_source_id
 
         progress_callback = self._catalog_progress(emit, include_orphaned=request.include_orphaned)
+        operation_id = str(payload.get("operationId", ""))
         outcome = self.catalog_scan_workflow.run(
             volume,
             include_orphaned=request.include_orphaned,
@@ -193,8 +194,8 @@ class RecoveryCommandHandler:
             validation_progress_callback=self._validation_progress(emit),
             phase_callback=self._catalog_phase_progress(emit),
             session_source_id=expected_source_id,
-            cancellation_requested=lambda: self._operation_cancelled(
-                str(payload.get("operationId", "")),
+            cancellation_requested=(
+                (lambda: self._operation_cancelled(operation_id)) if operation_id else None
             ),
             source_identity_validator=source_identity_is_current,
         )
