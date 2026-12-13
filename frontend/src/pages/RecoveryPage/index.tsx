@@ -371,6 +371,12 @@ export const RecoveryPage: React.FC = () => {
               end: contentCarving.allocationIndependentSearch.windowEndIndex,
               examined: contentCarving.allocationIndependentSearch.examinedBytes.toLocaleString(language),
               selected: contentCarving.allocationIndependentSearch.windowBytes.toLocaleString(language),
+              totalExamined: (contentCarving.allocationIndependentSearch.totalExaminedBytes
+                ?? contentCarving.allocationIndependentSearch.examinedBytes).toLocaleString(language),
+              authorized: (contentCarving.allocationIndependentSearch.authorizedBytes
+                ?? contentCarving.allocationIndependentSearch.windowBytes).toLocaleString(language),
+              budget: (contentCarving.allocationIndependentSearch.scanBudgetBytes
+                ?? contentCarving.allocationIndependentSearch.windowBytes).toLocaleString(language),
               pending: contentCarving.allocationIndependentSearch.pendingWindowCount,
               scope: t("allocationIndependentScope"),
               reason: contentCarving.allocationIndependentSearch.stopReason,

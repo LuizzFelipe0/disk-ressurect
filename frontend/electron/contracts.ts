@@ -254,6 +254,10 @@ export interface ContentCarvingSummary {
     windowEndIndex: number;
     windowBytes: number;
     examinedBytes: number;
+    totalExaminedBytes?: number;
+    authorizedBytes?: number;
+    scanBudgetBytes?: number;
+    remainingAuthorizedBytes?: number;
     pendingWindowCount: number;
     stopReason: string;
     continuationSupported: boolean;

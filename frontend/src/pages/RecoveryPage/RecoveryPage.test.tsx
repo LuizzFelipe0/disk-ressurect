@@ -776,7 +776,7 @@ describe("RecoveryPage audit details", () => {
     expect(within(dialog).getByText(/Registros órfãos por status de alocação/)).toBeTruthy();
     expect(within(dialog).getByText(/O carving encontrou/)).toBeTruthy();
     expect(within(dialog).queryByText(/faixas elegíveis/)).toBeNull();
-    expect(within(dialog).getByText(/Janela de alocação desconhecida 3–3: janela examinada parcialmente \(512 de 1\.024 bytes\); restam 7 janela\(s\)/)).toBeTruthy();
+    expect(within(dialog).getByText(/Janela de alocação desconhecida 3–3: janela examinada parcialmente \(512 de 1\.024 bytes nesta janela\); 512 de 1\.024 bytes autorizados examinados \(orçamento de varredura: 1\.024\); restam 7 janela\(s\)/)).toBeTruthy();
     expect(within(dialog).queryByText(/faixas elegíveis/)).toBeNull();
     expect(within(dialog).getByText(/\.jpg: 0 candidato\(s\) encontrado\(s\), 12 candidato\(s\) examinado\(s\)/)).toBeTruthy();
     expect(within(dialog).getByText(/Limites atingidos neste formato: leitura de candidatos/)).toBeTruthy();
