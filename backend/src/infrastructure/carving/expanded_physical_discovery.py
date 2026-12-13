@@ -316,11 +316,13 @@ class ExpandedPhysicalDiscovery:
             )
             bytes_scanned += result.bytes_scanned
             candidate_validation_bytes += result.candidate_bytes_read
-            retained_candidate_bytes += sum(item.size_bytes for item in result.files)
+            retained_candidate_bytes += sum(
+                len(candidate.data or b"") for candidate in result.files
+            )
             pending_for_tier = max(0, eligible_bytes - result.bytes_scanned)
             peak_candidate_buffer_bytes = max(
                 peak_candidate_buffer_bytes,
-                sum(len(candidate.data) for candidate in result.files),
+                sum(len(candidate.data or b"") for candidate in result.files),
             )
             if self.clock() - scan_started >= self.limits.time_seconds:
                 tier["stopReason"] = "time_budget"
@@ -341,14 +343,14 @@ class ExpandedPhysicalDiscovery:
                 tier["pendingBytes"] = item["pendingBytes"]
 
             for candidate in result.files:
-                digest = hashlib.sha256(candidate.data).hexdigest()
+                digest = candidate.content_digest.hex()
                 key = (int(candidate.offset), digest)
                 existing = candidates.get(key)
                 if existing is None:
                     candidates[key] = {
                         "offset": int(candidate.offset),
                         "extension": candidate.extension,
-                        "size_bytes": len(candidate.data),
+                        "size_bytes": candidate.size_bytes,
                         "sha256": digest,
                         "allocation_statuses": {allocation_status},
                     }

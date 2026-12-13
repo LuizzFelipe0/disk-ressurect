@@ -59,6 +59,8 @@ class CarvedContentRecord:
     data_is_complete: bool = True
     data_runs: tuple = ()
     raw_source_ranges: tuple[tuple[int, int], ...] = ()
+    raw_candidate_range_end: int | None = None
+    raw_content_sha256: str | None = None
     raw_data: bytes = b""
     fragment_source_ranges: tuple[tuple[int, int], ...] = ()
     fragment_eligible_ranges: tuple[tuple[int, int], ...] = ()
@@ -89,6 +91,16 @@ class CarvedContentRecord:
             self, "raw_source_ranges",
             tuple((int(start), int(end)) for start, end in self.raw_source_ranges),
         )
+        if self.raw_candidate_range_end is not None:
+            range_end = int(self.raw_candidate_range_end)
+            if range_end < int(self.offset) + int(self.file_size):
+                raise ValueError("Carved candidate exceeds its authorized source range")
+            object.__setattr__(self, "raw_candidate_range_end", range_end)
+        if self.raw_content_sha256 is not None:
+            digest = str(self.raw_content_sha256)
+            if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+                raise ValueError("Carved source digest must be lowercase SHA-256")
+            object.__setattr__(self, "raw_content_sha256", digest)
 
 
 class CatalogBuilder:
@@ -165,6 +177,7 @@ class CatalogBuilder:
                 extension=extension.casefold(),
                 size_bytes=int(content.size_bytes),
                 sha256=content.sha256,
+                range_end=getattr(record, "raw_candidate_range_end", None),
             ))
             path_parts = tuple(
                 part for part in str(node.full_path).replace("\\", "/").split("/") if part
@@ -381,7 +394,9 @@ class CatalogBuilder:
             if not is_directory:
                 resident_data = getattr(record, "resident_data", None)
                 provenance = getattr(record, "fragment_reconstruction_evidence", None)
+                raw_digest = getattr(record, "raw_content_sha256", None)
                 digest = (
+                    str(raw_digest) if raw_digest else
                     hashlib.sha256(bytes(resident_data)).hexdigest()
                     if resident_data is not None else
                     str(provenance.get("candidateSha256"))
@@ -436,6 +451,13 @@ class CatalogBuilder:
                         "content_carving", "mpeg_layer_iii_frame_sequence",
                         (("boundary", "unknown"), ("playability", "not_decoded")),
                     )
+                elif getattr(record, "raw_content_sha256", None):
+                    evidence = RecoveryEvidence(
+                        "content_carving", "contiguous_iso_bmff_structure",
+                        (("boundary", "declared_top_level_boxes"),
+                         ("historicalIntegrity", "unknown"),
+                         ("digestPurpose", "catalog_freshness_only")),
+                    )
                 else:
                     evidence = RecoveryEvidence(
                         "filesystem_metadata",
@@ -463,7 +485,8 @@ class CatalogBuilder:
                     allocation_state=allocation,
                     integrity_state=(
                         "unknown" if (fragment_reconstruction
-                                      or getattr(record, "historical_integrity_unknown", False)) else
+                                      or getattr(record, "historical_integrity_unknown", False)
+                                      or getattr(record, "raw_content_sha256", None)) else
                         "validated" if valid and consistent is not False else "partial"
                     ),
                     recoverability=(
@@ -656,6 +679,15 @@ class CatalogBuilder:
             candidate_restore_ranges=(
                 ((int(volume_start), int(volume_end)),)
                 if raw_candidate_references is not None else None
+            ),
+            candidate_ranges=(
+                ((int(volume_start), min(
+                    int(volume_end), int(volume_start) + int(
+                        getattr(options, "scan_budget_gib", 1)
+                    ) * 1024**3,
+                )),)
+                if allocation_status == "unknown" and volume_end is not None
+                else ranges
             ),
             require_all_retained_candidates=raw_candidate_references is not None,
             checkpoint_callback=checkpoint_callback,
@@ -1490,6 +1522,18 @@ class CatalogBuilder:
             },
             "formatsAttempted": [item.extension for item in carving.format_stats],
             "validationScope": "contiguous_structure_and_signature",
+            "streamingIsoBmff": {
+                "candidatesAttempted": carving.streaming_iso_bmff_candidates,
+                "validationBytesRead": carving.streaming_validation_bytes_read,
+                "digestBytesRead": carving.streaming_digest_bytes_read,
+                "sourceBytesRequested": carving.streaming_source_bytes_requested,
+                "sourceBytesReturned": carving.streaming_source_bytes_returned,
+                "sourceReadOperations": carving.streaming_source_read_operations,
+                "maxReadRequestBytes": carving.streaming_max_read_request_bytes,
+                "stopReasons": dict(carving.streaming_stop_reasons),
+                "maxCandidateBytes": RawContentCarver.MAX_STREAMED_ISO_BMFF_BYTES,
+                "candidateRetainedBytes": carving.streaming_retained_payload_bytes,
+            },
         }
 
     @staticmethod
@@ -1579,7 +1623,7 @@ class CarvedCandidateCatalog:
     def add(self, candidates, path_parts, allocation_status=None):
         added = 0
         for candidate in candidates:
-            digest = hashlib.sha256(candidate.data).digest()
+            digest = candidate.content_digest
             offset = int(candidate.offset)
             evidence = candidate.evidence or {}
             strategy = evidence.get("strategy", candidate.strategy)
@@ -1602,9 +1646,10 @@ class CarvedCandidateCatalog:
             ):
                 continue
             content = self.retained_candidate_data.get((offset, digest.hex()), candidate.data)
+            retained_content_bytes = len(content or b"")
             if (self.max_files is not None and self.added_count >= self.max_files
                     or self.max_retained_bytes is not None
-                    and self.retained_bytes + len(content) > self.max_retained_bytes):
+                    and self.retained_bytes + retained_content_bytes > self.max_retained_bytes):
                 self.session_limit_reached = True
                 continue
             self.content_digests.add(digest)
@@ -1634,18 +1679,19 @@ class CarvedCandidateCatalog:
                 offset=offset,
                 name=name,
                 resident_data=(
-                    None
-                    if is_reconstructed and strategy in {
+                    None if content is None or is_reconstructed and strategy in {
                         "single_idat_payload_split", "jpeg_fragment_reconstruction",
                         "jpeg_exif_thumbnail",
                     }
                     else content
                 ),
-                file_size=len(content),
+                file_size=candidate.size_bytes,
                 raw_source_ranges=(
-                    ((offset, offset + len(content)),)
+                    ((offset, offset + candidate.size_bytes),)
                     if candidate.strategy == "contiguous_carving" else ()
                 ),
+                raw_candidate_range_end=candidate.candidate_range_end,
+                raw_content_sha256=(digest.hex() if content is None else None),
                 cluster_allocation_status=candidate_allocation_status or "free",
                 catalog_content_validation=(
                     "fragment_structure_hypothesis" if is_reconstructed
@@ -1660,6 +1706,9 @@ class CarvedCandidateCatalog:
                     "A bounded sequence of consistent Layer III frames was found; "
                     "playability and the historical file boundary are unknown"
                     if candidate.extension == ".mp3" else
+                    "ISO-BMFF boxes and sample tables passed bounded validation; the digest "
+                    "supports catalog freshness only and historical integrity is unknown"
+                    if candidate.extension in {".mp4", ".mov"} and content is None else
                     "Contiguous format structure passed validation; allocation "
                     "is unknown or may describe current/reused data"
                     if allocation_status is not None else
@@ -1693,7 +1742,7 @@ class CarvedCandidateCatalog:
             added += 1
             self.added_count += 1
             if record.resident_data is not None:
-                self.retained_bytes += len(content)
+                self.retained_bytes += retained_content_bytes
         return added
 
 

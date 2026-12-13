@@ -8,10 +8,15 @@ import sys
 import struct
 import unittest
 import zlib
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from infrastructure.carving.content_carver import RawContentCarver
+from infrastructure.carving.content_carver import (
+    CarvedContent,
+    ContentCarveResult,
+    RawContentCarver,
+)
 from infrastructure.carving.expanded_physical_discovery import (
     ExpandedDiscoveryLimits,
     ExpandedPhysicalDiscovery,
@@ -173,6 +178,44 @@ def _discovery(source, **kwargs):
 
 
 class ExpandedPhysicalDiscoveryTests(unittest.TestCase):
+    def test_source_backed_candidates_remain_compact_evidence(self):
+        source = MemorySource(bytes(VOLUME_END))
+        candidate_bytes = b"synthetic streamed candidate"
+        candidate = CarvedContent(
+            offset=VOLUME_START + CLUSTER_BYTES,
+            extension=".mp4",
+            data=None,
+            logical_size_bytes=len(candidate_bytes),
+            sha256_digest=hashlib.sha256(candidate_bytes).digest(),
+        )
+        carve_result = ContentCarveResult(
+            files=(candidate,),
+            bytes_scanned=CLUSTER_BYTES,
+            scan_limit_reached=False,
+            candidate_bytes_read=len(candidate_bytes),
+            candidate_limit_reached=False,
+            file_count_limit_reached=False,
+            retained_bytes_limit_reached=False,
+            format_stats=(),
+        )
+
+        with patch.object(RawContentCarver, "scan", return_value=carve_result):
+            result = _discovery(source).discover(
+                enabled=True,
+                bitmap_bytes=bytes((0xFF,) * 8),
+                bitmap_valid=True,
+                identity_validator=lambda identity: identity == "synthetic-volume-1",
+            )
+
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(len(result.candidates), 1)
+        self.assertEqual(result.candidates[0].size_bytes, len(candidate_bytes))
+        self.assertEqual(
+            result.candidates[0].sha256,
+            hashlib.sha256(candidate_bytes).hexdigest(),
+        )
+        self.assertEqual(result.peak_candidate_buffer_bytes, 0)
+
     def test_complete_bitmap_finds_additional_allocated_content_without_attribution(self):
         trusted_original = _png((10, 20, 30, 255))
         allocated_original = _png((40, 50, 60, 255))

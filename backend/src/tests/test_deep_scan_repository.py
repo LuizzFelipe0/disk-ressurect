@@ -74,6 +74,7 @@ class DeepScanRepositoryTests(unittest.TestCase):
         disk = PhysicalDisk(0, "Recovery disk", 8 * 1024**3, "SERIAL-123")
         candidate = CarvedCandidateReference(
             offset=64, extension=".jpg", size_bytes=128, sha256="a" * 64,
+            range_end=512,
         )
         checkpoint = CarvingCheckpoint(
             range_fingerprint="b" * 64,
@@ -88,6 +89,7 @@ class DeepScanRepositoryTests(unittest.TestCase):
             processed_range_fingerprint="c" * 64,
             png_signature_offsets=(4096, 8192),
             png_signature_set_truncated=True,
+            candidate_range_fingerprint="d" * 64,
         )
 
         with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
@@ -105,6 +107,8 @@ class DeepScanRepositoryTests(unittest.TestCase):
         self.assertEqual(restored, checkpoint)
         self.assertNotIn("jpegSignatureOffsets", serialized)
         self.assertNotIn("jpegSignatureSetTruncated", serialized)
+        self.assertEqual(512, serialized["candidates"][0]["rangeEnd"])
+        self.assertEqual("d" * 64, serialized["candidateRangeFingerprint"])
 
     def test_carving_checkpoint_is_scoped_to_disk_and_volume_identity(self):
         volume = NTFSVolume(

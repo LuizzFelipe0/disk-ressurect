@@ -101,14 +101,14 @@ def validate_additional_candidate(data: bytes) -> AdditionalFormatCandidate | No
     return validate_iso_bmff_candidate(data)
 
 
-def validate_iso_bmff_candidate(data) -> AdditionalFormatCandidate | None:
+def validate_iso_bmff_candidate(data, *, max_boxes=MAX_ISO_BMFF_BOXES) -> AdditionalFormatCandidate | None:
     """Validate bounded ISO-BMFF box structure and supported sample-table bounds.
 
     This is a structural check, not a codec or playback test. It accepts
     bytes-like random-access objects (including a read-only memory map) without
     copying the complete media payload.
     """
-    return _validate_iso_bmff(data)
+    return _validate_iso_bmff(data, max_boxes=max_boxes)
 
 
 def _validate_rtf(data: bytes) -> AdditionalFormatCandidate | None:
@@ -573,7 +573,7 @@ def _iso_box(data, offset, end, *, allow_to_end, counter):
     if box_size < header_size or box_size > end - offset:
         return None
     counter[0] += 1
-    if counter[0] > MAX_ISO_BMFF_BOXES:
+    if counter[0] > counter[1]:
         return None
     return (box_type, offset + header_size, offset + box_size, offset,
             offset + box_size, size32 == 0)
@@ -756,11 +756,13 @@ def _validate_iso_sample_table(data, stbl, children, mdat_ranges, counter):
     return sample_index == sample_count
 
 
-def _validate_iso_bmff(data) -> AdditionalFormatCandidate | None:
+def _validate_iso_bmff(data, *, max_boxes=MAX_ISO_BMFF_BOXES) -> AdditionalFormatCandidate | None:
     if len(data) < 16 or data[4:8] != ISO_BMFF_FILE_TYPE:
         return None
     cursor = 0
-    counter = [0]
+    if isinstance(max_boxes, bool) or int(max_boxes) <= 0:
+        return None
+    counter = [0, min(MAX_ISO_BMFF_BOXES, int(max_boxes))]
     top_level = []
     movie_extension = ".mp4"
     while cursor < len(data):

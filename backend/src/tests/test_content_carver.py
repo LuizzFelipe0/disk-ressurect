@@ -338,7 +338,10 @@ class RawContentCarverTests(unittest.TestCase):
         stats = {item.extension: item for item in result.format_stats}
         self.assertEqual(stats[".mp4"].candidates_examined, 1)
         self.assertEqual(stats[".mp4"].files_found, 1)
-        self.assertEqual(stats[".mp4"].candidate_bytes_read, len(candidate))
+        self.assertEqual(
+            result.streaming_validation_bytes_read + result.streaming_digest_bytes_read,
+            stats[".mp4"].candidate_bytes_read,
+        )
 
     def test_carves_quicktime_mov_with_the_shared_bounded_iso_bmff_reader(self):
         disk = FakeDisk(size=4096)
@@ -352,7 +355,10 @@ class RawContentCarverTests(unittest.TestCase):
         stats = {item.extension: item for item in result.format_stats}
         self.assertEqual(stats[".mp4"].candidates_examined, 1)
         self.assertEqual(stats[".mp4"].files_found, 1)
-        self.assertEqual(stats[".mp4"].candidate_bytes_read, len(candidate))
+        self.assertEqual(
+            result.streaming_validation_bytes_read + result.streaming_digest_bytes_read,
+            stats[".mp4"].candidate_bytes_read,
+        )
 
     def test_carves_mp4_with_extended_and_uuid_headers(self):
         candidate = mp4()
@@ -446,7 +452,7 @@ class RawContentCarverTests(unittest.TestCase):
         stats = {item.extension: item for item in result.format_stats}
         self.assertEqual(result.files, ())
         self.assertEqual(stats[".office_zip"].candidate_bytes_read, 16)
-        self.assertEqual(stats[".mp4"].candidate_bytes_read, 8)
+        self.assertEqual(stats[".mp4"].candidate_bytes_read, 16)
         self.assertTrue(stats[".office_zip"].candidate_limit_reached)
         self.assertTrue(stats[".mp4"].candidate_limit_reached)
         self.assertFalse(result.candidate_limit_reached)
