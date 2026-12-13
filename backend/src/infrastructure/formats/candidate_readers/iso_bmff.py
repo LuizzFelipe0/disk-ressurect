@@ -175,12 +175,16 @@ def read_iso_bmff_streaming(
     saw_ftyp = saw_mdat = saw_moov = False
     box_count = 0
     candidate_size = 0
+    validation = None
+    awaiting_additional_mdat = False
     try:
         while cursor < end:
             reader.check()
             header = reader.read(cursor, 8)
             size32 = int.from_bytes(header[:4], "big")
             box_type = header[4:8]
+            if awaiting_additional_mdat and box_type != b"mdat":
+                raise _ISOReadStop("invalid_or_unsupported_container")
             header_size = 8
             if size32 == 0:
                 raise _ISOReadStop("size_zero_ambiguous")
@@ -215,16 +219,20 @@ def read_iso_bmff_streaming(
                 raise _ISOReadStop("file_size")
             cursor = box_end
             if saw_ftyp and saw_mdat and saw_moov:
-                break
+                view = _ISOSourceView(reader, offset, candidate_size)
+                from infrastructure.formats.additional import validate_iso_bmff_candidate
+
+                validation = validate_iso_bmff_candidate(
+                    view, max_boxes=MAX_STREAMED_ISO_BMFF_BOXES,
+                )
+                if (validation is not None
+                        and validation.extension in {".mp4", ".mov"}
+                        and validation.support_status == "supported"
+                        and validation.size_bytes == candidate_size):
+                    break
+                awaiting_additional_mdat = True
         if not (saw_ftyp and saw_mdat and saw_moov):
             raise _ISOReadStop("incomplete_container")
-
-        view = _ISOSourceView(reader, offset, candidate_size)
-        from infrastructure.formats.additional import validate_iso_bmff_candidate
-
-        validation = validate_iso_bmff_candidate(
-            view, max_boxes=MAX_STREAMED_ISO_BMFF_BOXES,
-        )
         if (validation is None or validation.extension not in {".mp4", ".mov"}
                 or validation.support_status != "supported"
                 or validation.size_bytes != candidate_size):

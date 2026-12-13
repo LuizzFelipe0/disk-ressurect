@@ -52,13 +52,12 @@ def _movie(sample_data):
     return ftyp + moov + _box(b"mdat", sample_data), sample_offset
 
 
-def _movie_with_multiple_mdats(first_sample, second_sample):
+def _movie_with_multiple_mdats(first_sample, second_sample, *, moov_before_mdats=False):
     def fullbox(kind, payload):
         return _box(kind, b"\x00" * 4 + payload)
 
     ftyp = _box(b"ftyp", b"isom\x00\x00\x00\x00isom")
     first_mdat = _box(b"mdat", first_sample)
-    second_mdat_offset = len(ftyp) + len(first_mdat) + 8
     second_mdat = _box(b"mdat", second_sample)
     stsd = fullbox(b"stsd", struct.pack(">I", 1) + _box(b"avc1", bytes(78)))
     stts = fullbox(b"stts", struct.pack(">III", 1, 2, 1))
@@ -69,8 +68,9 @@ def _movie_with_multiple_mdats(first_sample, second_sample):
     )
     tables = stsd + stts + stsc + stsz
     moov_size = 40 + len(tables) + 24
-    first_sample_offset = len(ftyp) + 8
-    second_sample_offset = second_mdat_offset
+    mdat_start = len(ftyp) + (moov_size if moov_before_mdats else 0)
+    first_sample_offset = mdat_start + 8
+    second_sample_offset = mdat_start + len(first_mdat) + 8
     stco = fullbox(
         b"stco", struct.pack(">I", 2)
         + struct.pack(">II", first_sample_offset, second_sample_offset),
@@ -78,6 +78,8 @@ def _movie_with_multiple_mdats(first_sample, second_sample):
     stbl = _box(b"stbl", tables + stco)
     moov = _box(b"moov", _box(b"trak", _box(b"mdia", _box(b"minf", stbl))))
     assert len(moov) == moov_size
+    if moov_before_mdats:
+        return ftyp + moov + first_mdat + second_mdat
     return ftyp + first_mdat + second_mdat + moov
 
 
@@ -264,13 +266,18 @@ class IsoBmffFragmentEvidenceExperimentTests(unittest.TestCase):
         )
 
     def test_streaming_reader_preserves_multiple_mdat_sample_ranges(self):
-        candidate = _movie_with_multiple_mdats(b"first sample", b"second sample")
+        for moov_before_mdats in (False, True):
+            with self.subTest(moov_before_mdats=moov_before_mdats):
+                candidate = _movie_with_multiple_mdats(
+                    b"first sample", b"second sample",
+                    moov_before_mdats=moov_before_mdats,
+                )
 
-        result = self._stream_read(candidate, byte_budget=len(candidate) * 4)
+                result = self._stream_read(candidate, byte_budget=len(candidate) * 4)
 
-        self.assertEqual(".mp4", result.extension)
-        self.assertEqual(len(candidate), result.size_bytes)
-        self.assertEqual(hashlib.sha256(candidate).hexdigest(), result.sha256)
+                self.assertEqual(".mp4", result.extension)
+                self.assertEqual(len(candidate), result.size_bytes)
+                self.assertEqual(hashlib.sha256(candidate).hexdigest(), result.sha256)
 
     def test_carver_does_not_read_candidates_outside_their_authorized_range(self):
         candidate, _sample_offset = _movie(bytes(range(64)))
