@@ -137,6 +137,7 @@ class CatalogScanWorkflow:
                     phase_callback=phase_for_page,
                     session_source_id=continuation_source_id,
                     cancellation_requested=cancellation_requested,
+                    source_identity_validator=source_identity_validator,
                     operation_budget_usage=operation_budget_usage,
                     validation_scan_snapshot=validation_scan_snapshot,
                     abort_on_validation_error=True,
@@ -248,6 +249,7 @@ class CatalogScanWorkflow:
         phase_callback,
         session_source_id=None,
         cancellation_requested=None,
+        source_identity_validator=None,
         operation_budget_usage=None,
         validation_scan_snapshot=None,
         abort_on_validation_error=False,
@@ -637,6 +639,17 @@ class CatalogScanWorkflow:
                         carving_checkpoint_callback,
                     )
                 raise
+
+            if source_identity_validator is not None:
+                try:
+                    if not source_identity_validator():
+                        raise ValueError(
+                            "Selected partition belongs to a different storage source; rescan it"
+                        )
+                except Exception:
+                    if session_cataloging:
+                        self.catalog_builder.content_reference_store.abort_catalog()
+                    raise
 
             if phase_callback is not None:
                 phase_callback("catalog_finalizing", 0, 0)
