@@ -135,6 +135,10 @@ def expanded_discovery(payload, session, storage_service, cancelled):
         "peakCandidateBufferBytes": result.peak_candidate_buffer_bytes,
         "pendingRangeBytes": result.pending_range_bytes,
         "elapsedSeconds": result.elapsed_seconds,
+        "scanElapsedSeconds": result.scan_elapsed_seconds,
+        "preparationElapsedSeconds": max(
+            0.0, result.elapsed_seconds - result.scan_elapsed_seconds,
+        ),
     }
 
 

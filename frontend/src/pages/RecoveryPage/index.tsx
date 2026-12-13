@@ -43,6 +43,7 @@ export const RecoveryPage: React.FC = () => {
     Boolean(recovery.selectedVolumeId), Boolean(recovery.catalog), recovery.selectedIds.size,
   );
   const [recoveryLevel, setRecoveryLevel] = React.useState<RecoveryLevel>("basic");
+  const [authorizeUnknownAllocation, setAuthorizeUnknownAllocation] = React.useState(false);
   const [catalogRecoveryLevel, setCatalogRecoveryLevel] = React.useState<RecoveryLevel | null>(null);
   const [auditOpen, setAuditOpen] = React.useState(false);
   const [recoveryResultsOpen, setRecoveryResultsOpen] = React.useState(false);
@@ -54,6 +55,7 @@ export const RecoveryPage: React.FC = () => {
   const recoveryResultsTriggerRef = React.useRef<HTMLSpanElement>(null);
   const recoveryResultsWereOpen = React.useRef(false);
   const t = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(language, key, values);
+  React.useEffect(() => setAuthorizeUnknownAllocation(false), [recovery.selectedVolumeId]);
   const searchActive = Boolean(recovery.searchQuery.trim());
   const visibleRoots = searchActive && !recovery.searchingCatalog && recovery.searchResult
     ? recovery.searchResult.results
@@ -156,10 +158,16 @@ export const RecoveryPage: React.FC = () => {
     t("home"), t("storageStep"), t("scanStep"), t("catalogStep"), t("recoveryStep"),
   ];
   const runCatalogBuild = async () => {
-    const built = await recovery.buildCatalog(false, undefined, true, recoveryLevel);
-    if (built) {
-      setCatalogRecoveryLevel(recoveryLevel);
-      setActiveStep(3);
+    try {
+      const built = await recovery.buildCatalog(
+        false, undefined, true, recoveryLevel, authorizeUnknownAllocation,
+      );
+      if (built) {
+        setCatalogRecoveryLevel(recoveryLevel);
+        setActiveStep(3);
+      }
+    } finally {
+      setAuthorizeUnknownAllocation(false);
     }
   };
 
@@ -183,6 +191,8 @@ export const RecoveryPage: React.FC = () => {
 
       {activeStep === 2 && <ScanStep recovery={recovery} language={language} t={t}
         recoveryLevel={recoveryLevel} setRecoveryLevel={setRecoveryLevel}
+        authorizeUnknownAllocation={authorizeUnknownAllocation}
+        setAuthorizeUnknownAllocation={setAuthorizeUnknownAllocation}
         onBack={() => setActiveStep(1)} onStart={() => void runCatalogBuild()} />}
 
       <CatalogStep recovery={recovery} language={language} t={t} visited={catalogStepVisited}
@@ -339,7 +349,7 @@ export const RecoveryPage: React.FC = () => {
               : contentCarving.validationScope,
           })}</p>}
           {renderFormatDiagnostics(contentCarving)}
-          {contentCarving.rangePage && <p role="status">
+          {contentCarving.rangePage && !contentCarving.allocationIndependentSearch && <p role="status">
             {t("trustedRangeSummary", {
               retained: contentCarving.rangePage.retainedRangeCount,
               observed: contentCarving.rangePage.observedRangeCount,
@@ -349,6 +359,22 @@ export const RecoveryPage: React.FC = () => {
               || !contentCarving.rangePage.collectionScopeComplete
               ? ` ${t("trustedRangeIncomplete", { reason: contentCarving.stopReason ?? "unknown" })}`
               : ` ${t("trustedRangeComplete")}`}
+          </p>}
+          {contentCarving.allocationIndependentSearch && <p role="status">
+            {t("allocationIndependentSummary", {
+              status: t(contentCarving.allocationIndependentSearch.status === "window_scanned"
+                ? "allocationWindowScanned"
+                : contentCarving.allocationIndependentSearch.status === "partial_window"
+                  ? "allocationWindowPartial"
+                  : "allocationWindowNotExamined"),
+              start: contentCarving.allocationIndependentSearch.windowStartIndex + 1,
+              end: contentCarving.allocationIndependentSearch.windowEndIndex,
+              examined: contentCarving.allocationIndependentSearch.examinedBytes.toLocaleString(language),
+              selected: contentCarving.allocationIndependentSearch.windowBytes.toLocaleString(language),
+              pending: contentCarving.allocationIndependentSearch.pendingWindowCount,
+              scope: t("allocationIndependentScope"),
+              reason: contentCarving.allocationIndependentSearch.stopReason,
+            })}
           </p>}
           {contentCarving.continuation && <p role="status">
             {t("continuationSummary", {

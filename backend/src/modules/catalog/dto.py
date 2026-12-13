@@ -79,6 +79,7 @@ class VolumeSelectionRequestDto:
     carving_options: CarvingOptionsDto = CarvingOptionsDto()
     force_fresh_validation: bool = True
     recovery_level: RecoveryLevel | None = None
+    authorize_unknown_allocation: bool = False
 
     @classmethod
     def from_payload(cls, payload):
@@ -92,16 +93,24 @@ class VolumeSelectionRequestDto:
         if not isinstance(force_fresh_validation, bool):
             raise ValueError("forceFreshValidation must be a boolean")
         recovery_level = payload.get("recoveryLevel")
+        authorize_unknown_allocation = payload.get("authorizeUnknownAllocation", False)
+        if not isinstance(authorize_unknown_allocation, bool):
+            raise ValueError("authorizeUnknownAllocation must be a boolean")
         if "recoveryLevel" in payload:
             if not isinstance(recovery_level, str) or recovery_level not in RECOVERY_LEVELS:
                 raise ValueError("recoveryLevel must be basic, intermediate or advanced")
             conflicting_fields = {"includeOrphaned", "forceFreshValidation", "carvingOptions"}.intersection(payload)
             if conflicting_fields:
                 raise ValueError("legacy scan options cannot be combined with recoveryLevel")
+            if authorize_unknown_allocation and recovery_level != "advanced":
+                raise ValueError("unknown-allocation search requires the advanced recovery level")
             carving_options = CarvingOptionsDto()
         else:
+            if authorize_unknown_allocation:
+                raise ValueError("unknown-allocation search requires the advanced recovery level")
             carving_options = CarvingOptionsDto.from_payload(payload.get("carvingOptions", {}))
-        return cls(value, include_orphaned, carving_options, force_fresh_validation, recovery_level)
+        return cls(value, include_orphaned, carving_options, force_fresh_validation,
+                   recovery_level, authorize_unknown_allocation)
 
 
 @dataclass(frozen=True)

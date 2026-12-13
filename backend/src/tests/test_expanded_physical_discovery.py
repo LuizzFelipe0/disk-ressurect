@@ -384,6 +384,45 @@ class ExpandedPhysicalDiscoveryTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, "time_budget")
         self.assertGreater(result.pending_range_bytes, 0)
 
+    def test_time_limit_starts_after_range_planning(self):
+        content = bytearray(VOLUME_END)
+        _place(content, 2, _png((40, 50, 60, 255)))
+        source = MemorySource(content)
+        ticks = iter((0.0, 5.0, 5.0, 5.0, 5.0, 5.0))
+        clock = lambda: next(ticks, 5.0)
+        result = _discovery(
+            source, limits=replace(ExpandedDiscoveryLimits(), time_seconds=1.0),
+            clock=clock,
+        ).discover(
+            enabled=True, bitmap_valid=False,
+            identity_validator=lambda identity: identity == "synthetic-volume-1",
+        )
+        self.assertGreater(result.bytes_scanned, 0)
+        self.assertGreater(result.elapsed_seconds, result.scan_elapsed_seconds)
+
+    def test_read_completed_at_deadline_remains_counted_as_examined(self):
+        content = bytearray(VOLUME_END)
+        _place(content, 2, _png((40, 50, 60, 255)))
+        clock_state = [0.0]
+
+        class SlowSource(MemorySource):
+            def read_at(self, offset, size):
+                data = super().read_at(offset, size)
+                clock_state[0] = 1.1
+                return data
+
+        result = _discovery(
+            SlowSource(content),
+            limits=replace(ExpandedDiscoveryLimits(), time_seconds=1.0),
+            clock=lambda: clock_state[0],
+        ).discover(
+            enabled=True, bitmap_valid=False,
+            identity_validator=lambda identity: identity == "synthetic-volume-1",
+        )
+        self.assertEqual("time_budget", result.stop_reason)
+        self.assertGreater(result.bytes_scanned, 0)
+        self.assertEqual(result.bytes_scanned, result.tiers["unknown_allocation"]["scannedBytes"])
+
     def test_collector_range_cap_reports_retained_and_pending_ranges(self):
         bitmap = bytes((0b01010101,)) * (CLUSTER_COUNT // 8)
         result = _discovery(MemorySource(bytes(VOLUME_END)), limits=replace(

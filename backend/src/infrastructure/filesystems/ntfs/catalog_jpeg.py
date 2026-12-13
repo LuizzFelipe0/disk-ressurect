@@ -104,7 +104,7 @@ def _collect_inputs(usage, ranges, carving, catalog_limits):
 
 def _recover_thumbnails(
     jpeg_source, carving, eligible_ranges, candidate_catalog, usage, catalog_limits,
-    cancelled, phase_callback=None,
+    cancelled, phase_callback=None, allocation_status="free",
 ):
     accepted_thumbnails = []
     thumbnail_results = []
@@ -196,7 +196,7 @@ def _recover_thumbnails(
         added = candidate_catalog.add(
             accepted_thumbnails,
             ("Lost_Files_DeepScan", "JPEGThumbnails"),
-            allocation_status="free",
+            allocation_status=allocation_status,
         )
         usage["jpegCandidatesAdded"] += added
         usage["jpegRetainedBytes"] += sum(len(item.data) for item in accepted_thumbnails)
@@ -206,6 +206,7 @@ def _recover_thumbnails(
 def _recover_fragments(
     jpeg_source, signature_offsets, eligible_ranges, candidate_catalog, usage, catalog_limits,
     cancelled, *, volume_start, volume_end, cluster_size, source_id,
+    allocation_status="free",
 ):
     search_offsets = tuple(sorted(signature_offsets))
     fragment_candidates = []
@@ -376,14 +377,16 @@ def _recover_fragments(
         added = candidate_catalog.add(
             fragment_candidates,
             ("Lost_Files_DeepScan", "JPEGFragmentHypotheses"),
-            allocation_status="free",
+            allocation_status=allocation_status,
         )
         usage["jpegCandidatesAdded"] += added
     return search_outcomes, fragment_candidates
 
 
 def _scope(carving, ranges, ranges_truncated, page):
-    pending = int(page.get("pendingRangeCount", 0))
+    pending = int(page.get(
+        "reconstructionPendingRangeCount", page.get("pendingRangeCount", 0),
+    ))
     if (carving.scan_limit_reached or carving.candidate_limit_reached
             or carving.file_count_limit_reached or carving.retained_bytes_limit_reached
             or ranges_truncated):
@@ -392,7 +395,9 @@ def _scope(carving, ranges, ranges_truncated, page):
         not carving.jpeg_signature_set_truncated
         and not page.get("truncated", False)
         and pending == 0
-        and bool(page.get("collectionScopeComplete", True))
+        and bool(page.get(
+            "reconstructionScopeComplete", page.get("collectionScopeComplete", True),
+        ))
         and (carving.checkpoint is None or carving.checkpoint.range_index >= len(ranges))
     )
     return pending > 0, complete
@@ -403,6 +408,7 @@ def reconstruct_jpeg_candidates(
     source_resolver, ranges_truncated,
     volume_start, volume_end, cluster_size, source, volume, source_id,
     operation_budget, cancelled, range_page_progress, phase_callback=None,
+    allocation_status="free",
 ):
     """Run one aggregate-bounded advanced JPEG operation on trusted free ranges."""
     scope_pending, scope_complete = _scope(carving, ranges, ranges_truncated, range_page_progress or {})
@@ -515,12 +521,13 @@ def reconstruct_jpeg_candidates(
     started = time.monotonic()
     thumbnail_results = _recover_thumbnails(
         jpeg_source, carving, eligible_ranges, candidate_catalog, usage,
-        catalog_limits, cancelled, phase_callback,
+        catalog_limits, cancelled, phase_callback, allocation_status,
     )
     search_outcomes, fragment_candidates = _recover_fragments(
         jpeg_source, signature_offsets, eligible_ranges, candidate_catalog, usage, catalog_limits,
         cancelled, volume_start=volume_start, volume_end=volume_end,
         cluster_size=cluster_size, source_id=source_id,
+        allocation_status=allocation_status,
     )
     elapsed_this_call = max(0.0, time.monotonic() - started)
     # The operation budget counts actual algorithm-reported times; this

@@ -62,7 +62,8 @@ def _progressive_jpeg() -> bytes:
 
 def _catalog(data: bytes, *, enabled: bool, changed_identity: bool = False,
              builder_type=CatalogBuilder, cancelled=None, operation_budget=None,
-             recovery_level=None, phase_events=None):
+             recovery_level=None, phase_events=None, allocation_status="free",
+             reconstruction_ranges=None):
     builder_disks = []
 
     def disk_factory(_disk_number):
@@ -101,11 +102,59 @@ def _catalog(data: bytes, *, enabled: bool, changed_identity: bool = False,
         ),
         cancellation_requested=cancelled,
         jpeg_operation_budget_usage=operation_budget,
+        allocation_status=allocation_status,
+        reconstruction_ranges=reconstruction_ranges,
     )
     return builder, snapshot, volume, builder_disks
 
 
 class JPEGReconstructionIntegrationTests(unittest.TestCase):
+    def test_unknown_allocation_candidate_reconstructs_and_extracts_without_integrity_claim(self):
+        original = jpeg_fixture(seed=418, quality=81)
+        fragmented, _oracle_continuation = _split_forward(original)
+        source_hash_before = hashlib.sha256(fragmented).digest()
+        contiguous = RawContentCarver(MemoryDisk(fragmented)).scan(((0, len(fragmented)),))
+        self.assertFalse(any(item.data == original for item in contiguous.files))
+
+        builder, snapshot, _volume, opened = _catalog(
+            fragmented, enabled=True, recovery_level="advanced",
+            allocation_status="unknown", reconstruction_ranges=((0, len(fragmented)),),
+        )
+        candidates = [
+            node for node in snapshot.catalog.nodes.values()
+            if node.candidate is not None
+            and (node.properties.get("fragmentReconstruction") or {}).get("strategy")
+            == "jpeg_fragment_reconstruction"
+        ]
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("unknown", candidates[0].properties["clusterAllocationStatus"])
+        self.assertEqual("unknown", candidates[0].candidate.integrity_state)
+        self.assertEqual("unknown", candidates[0].properties[
+            "fragmentReconstruction"]["historicalIntegrity"])
+
+        reader = NTFSContentReferenceReader(
+            lambda _source: MemoryDisk(fragmented), builder.content_reference_store,
+        )
+        extractor = Extractor(
+            snapshot.source, snapshot.catalog.nodes,
+            root_nodes=snapshot.catalog.root_nodes, content_reader=reader,
+        )
+        with tempfile.TemporaryDirectory() as destination:
+            self.assertGreaterEqual(extractor.extract(destination), 1)
+            recovered_hashes = {
+                hashlib.sha256(Path(os.path.join(root, name)).read_bytes()).digest()
+                for root, _directories, names in os.walk(destination)
+                for name in names
+            }
+
+        expected_hash = hashlib.sha256(original).digest()
+        self.assertNotIn(expected_hash, {
+            hashlib.sha256(item.data).digest() for item in contiguous.files
+        })
+        self.assertIn(expected_hash, recovered_hashes)
+        self.assertEqual(source_hash_before, hashlib.sha256(fragmented).digest())
+        self.assertTrue(all(disk.closed for disk in opened))
+
     def test_opt_in_reconstructs_and_extracts_a_candidate_missed_by_contiguous_carving(self):
         original = jpeg_fixture(seed=181, quality=78)
         self.assertGreater(len(original), CLUSTER * 3)
@@ -136,7 +185,8 @@ class JPEGReconstructionIntegrationTests(unittest.TestCase):
             fragmented, enabled=False, recovery_level="advanced", phase_events=advanced_phases,
         )
         self.assertLess(
-            next(i for i, event in enumerate(advanced_phases) if event[0] == "content_carving"),
+            next(i for i, event in enumerate(advanced_phases)
+                 if event[0] in {"content_carving", "unknown_allocation_search"}),
             next(i for i, event in enumerate(advanced_phases) if event[0] == "jpeg_reconstruction"),
         )
         candidates = [

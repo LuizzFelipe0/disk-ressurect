@@ -26,10 +26,15 @@ class PageEvidence:
     truncated: bool = False
     uncertain_ranges: Mapping[str, Ranges] | None = None
     uncertain_truncated: Mapping[str, bool] | None = None
+    allocation_bitmap_valid: bool | None = None
 
     @classmethod
     def from_report(cls, report, partition_offset):
         offset = int(partition_offset)
+        check = next((
+            item for item in report.get("ntfs_checks", ())
+            if int(item.get("partitionOffset", -1)) == offset
+        ), {})
         return cls(
             orphans=report.get("orphan_records_by_partition", {}).get(offset),
             ranges=report.get("content_carving_ranges_by_partition", {}).get(offset),
@@ -38,4 +43,8 @@ class PageEvidence:
             uncertain_truncated=report.get(
                 "uncertain_content_carving_ranges_truncated_by_partition", {},
             ).get(offset),
+            allocation_bitmap_valid=(
+                bool(check["bitmapRecordValid"])
+                if "bitmapRecordValid" in check else None
+            ),
         )

@@ -345,7 +345,8 @@ const DiscoveryResultView: React.FC<{ result: ExpandedDiscoveryResult; language:
           {candidate.extension} · {metric(candidate.sizeBytes, language)} · {t("discoveryStructuralMatch")} · {t("discoveryAttributionUnknown")}
           {candidate.allocationStatuses.length > 0 && <span> · {candidate.allocationStatuses.map((status) => tierLabel(status, language)).join(", ")}</span>}
         </li>)}</CandidateList>
-      </> : <EmptyEvidence>{t("discoveryNoCandidates")}</EmptyEvidence>}
+      </> : <EmptyEvidence>{t(result.scanBytes > 0
+        ? "discoveryNoCandidates" : "discoveryNoRangesExamined")}</EmptyEvidence>}
       <p>{t("discoveryCategoriesMayOverlap")}</p>
       <TierList>
         {visibleTiers.map(([key, values]) => <TierCoverageCard key={key} tier={key} values={values} language={language} volumeBytes={volumeBytes} />)}
@@ -360,6 +361,10 @@ const DiscoveryResultView: React.FC<{ result: ExpandedDiscoveryResult; language:
           <dt>{t("discoveryRequestedReadBytes")}</dt><dd>{metric(result.requestedSourceBytes, language)}</dd>
           <dt>{t("discoveryReturnedReadBytes")}</dt><dd>{metric(result.sourceReadBytes, language)}</dd>
           <dt>{t("discoveryReadOperations")}</dt><dd>{result.sourceReadOperations.toLocaleString(language)}</dd>
+          {typeof result.scanElapsedSeconds === "number" && <>
+            <dt>{t("discoveryScanElapsed")}</dt><dd>{t("discoverySeconds", { seconds: result.scanElapsedSeconds.toFixed(2) })}</dd>
+            <dt>{t("discoveryPreparationElapsed")}</dt><dd>{t("discoverySeconds", { seconds: (result.preparationElapsedSeconds ?? 0).toFixed(2) })}</dd>
+          </>}
           <dt>{t("discoveryCandidateValidationBytes")}</dt><dd>{metric(result.candidateValidationBytes, language)}</dd>
           <dt>{t("discoveryCandidateBufferEstimate")}</dt><dd>{metric(result.peakCandidateBufferBytes, language)}</dd>
           <dt>{t("discoveryPendingCategoryWork")}</dt><dd>{metric(result.pendingRangeBytes, language)}</dd>

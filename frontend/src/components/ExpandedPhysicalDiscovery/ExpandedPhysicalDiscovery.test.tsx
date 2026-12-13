@@ -21,18 +21,10 @@ const result: ExpandedDiscoveryResult = {
       pendingBytes: 499052969984,
       stopReason: "time_budget",
       rangeTruncated: true,
-      candidateCount: 1,
+      candidateCount: 0,
     },
   },
-  candidates: [{
-    offset: 8192,
-    extension: ".png",
-    sizeBytes: 1024,
-    sha256: "a".repeat(64),
-    allocationStatuses: ["unknown_allocation"],
-    structuralStatus: "format_structure_valid",
-    historicalAttribution: "unverified",
-  }],
+  candidates: [],
   sourceReadBytes: 0,
   requestedSourceBytes: 0,
   sourceReadOperations: 0,
@@ -66,7 +58,7 @@ describe("ExpandedPhysicalDiscoveryPanel", () => {
     expect(screen.getByRole("checkbox").closest("details")?.open).toBe(false);
 
     fireEvent.click(screen.getByText("Expanded physical discovery"));
-    const consent = screen.getByRole("checkbox", { name: /current file data/ });
+    const consent = screen.getByRole("checkbox", { name: /I authorize the bounded search/ });
     const run = screen.getByRole("button", { name: "Run bounded discovery" });
     expect((run as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(consent);
@@ -83,6 +75,7 @@ describe("ExpandedPhysicalDiscoveryPanel", () => {
     expect(screen.getByText("Allocation bitmap unavailable or invalid")).toBeTruthy();
     expect(screen.getByText("Unknown allocation")).toBeTruthy();
     expect(screen.getByText("Range scan work").nextElementSibling?.textContent).toContain("0 B");
+    expect(screen.getByText("No ranges were examined; this result makes no claim about files on the volume.")).toBeTruthy();
     expect(screen.getByText("Selected for this pass").nextElementSibling?.textContent).toContain("8 MiB");
     const technical = screen.getByText("Technical details").closest("details");
     expect(technical?.open).toBe(false);
@@ -97,7 +90,7 @@ describe("ExpandedPhysicalDiscoveryPanel", () => {
   it("does not permit a second attempt for the same catalog", () => {
     renderPanel({ attempted: true });
     fireEvent.click(screen.getByText("Expanded physical discovery"));
-    fireEvent.click(screen.getByRole("checkbox", { name: /current file data/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /I authorize the bounded search/ }));
     expect((screen.getByRole("button", { name: "Run bounded discovery" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("This catalog has already been searched.")).toBeTruthy();
   });

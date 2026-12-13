@@ -23,6 +23,9 @@ class CatalogScanWorkflow:
     """Coordinate catalog scanning while keeping command handling at the boundary."""
 
     CHECKPOINT_INTERVAL_BYTES = 256 * 1024 * 1024
+    # Streaming windows are bounded by the existing cumulative scan budget;
+    # this does not retain a window-sized buffer in memory.
+    UNKNOWN_ALLOCATION_PAGE_BYTES = 1024 * 1024 * 1024
 
     RAW_CHECKPOINT_IDENTITY_VERSION = 3
     MAX_CONTINUATION_PASSES = 4
@@ -43,6 +46,7 @@ class CatalogScanWorkflow:
         force_fresh_validation,
         carving_options,
         recovery_level: RecoveryLevel | None = None,
+        authorize_unknown_allocation=False,
         progress_callback,
         validation_progress_callback,
         phase_callback,
@@ -54,12 +58,15 @@ class CatalogScanWorkflow:
         include_orphaned, force_fresh_validation, carving_options = self._resolve_recovery_level(
             recovery_level, include_orphaned, force_fresh_validation, carving_options,
         )
+        if authorize_unknown_allocation and recovery_level != "advanced":
+            raise ValueError("Unknown-allocation search requires the advanced recovery level")
         if (not include_orphaned or self.session is None or not session_source_id):
             return self._run_page(
                 volume,
                 include_orphaned=include_orphaned,
                 force_fresh_validation=force_fresh_validation,
                 carving_options=carving_options,
+                authorize_unknown_allocation=authorize_unknown_allocation,
                 progress_callback=progress_callback,
                 validation_progress_callback=validation_progress_callback,
                 phase_callback=phase_callback,
@@ -82,6 +89,7 @@ class CatalogScanWorkflow:
         owner_key = self._raw_checkpoint_owner(volume)
         range_scope_key = self._session_range_scope_key(
             continuation_source_id, volume, carving_options,
+            authorize_unknown_allocation=authorize_unknown_allocation,
         )
         latest = None
         passes = 0
@@ -103,6 +111,7 @@ class CatalogScanWorkflow:
                     include_orphaned=include_orphaned,
                     force_fresh_validation=force_fresh_validation,
                     carving_options=carving_options,
+                    authorize_unknown_allocation=authorize_unknown_allocation,
                     progress_callback=progress_callback,
                     validation_progress_callback=validation_progress_callback,
                     phase_callback=phase_callback,
@@ -171,6 +180,7 @@ class CatalogScanWorkflow:
         include_orphaned,
         force_fresh_validation,
         carving_options,
+        authorize_unknown_allocation=False,
         progress_callback,
         validation_progress_callback,
         phase_callback,
@@ -204,6 +214,7 @@ class CatalogScanWorkflow:
                 session_source_id, volume, carving_options,
                 source_size=int(session_source.size_bytes),
                 source_bytes_per_sector=int(session_source.bytes_per_sector),
+                authorize_unknown_allocation=authorize_unknown_allocation,
             )
             range_progress = self.session.load_scan_range_progress(
                 self._raw_checkpoint_owner(volume), range_scope_key,
@@ -238,6 +249,38 @@ class CatalogScanWorkflow:
                 if abort_on_validation_error:
                     raise
                 validation_summary = self._unavailable_validation_summary(exc)
+
+        unknown_page_progress = None
+        reconstruction_ranges = None
+        allocation_status = "free"
+        if (authorize_unknown_allocation and evidence.allocation_bitmap_valid is not True
+                and not evidence.ranges):
+            volume_start = int(volume.partition_offset)
+            volume_end = volume_start + int(volume.partition_size)
+            page_index = max(0, int(range_start_index))
+            page_start = volume_start + page_index * self.UNKNOWN_ALLOCATION_PAGE_BYTES
+            if page_start < volume_end:
+                page_end = min(volume_end, page_start + self.UNKNOWN_ALLOCATION_PAGE_BYTES)
+                page_count = (
+                    int(volume.partition_size) + self.UNKNOWN_ALLOCATION_PAGE_BYTES - 1
+                ) // self.UNKNOWN_ALLOCATION_PAGE_BYTES
+                pending_pages = max(0, page_count - page_index - 1)
+                evidence = replace(evidence, ranges=((page_start, page_end),), truncated=False)
+                allocation_status = "unknown"
+                reconstruction_ranges = ((volume_start, volume_end),)
+                unknown_page_progress = {
+                    "rangeWindowStartIndex": page_index,
+                    "rangeWindowEndIndex": page_index + 1,
+                    "observedRangeCount": page_count,
+                    "pendingRangeCount": pending_pages,
+                    "nextRangeIndex": page_index + 1 if pending_pages else None,
+                    "truncated": False,
+                    "byteLimitReached": False,
+                    "reconstructionPendingRangeCount": 0,
+                    "reconstructionScopeComplete": True,
+                    "collectionScopeComplete": True,
+                }
+                carving_range_progress = unknown_page_progress
 
         source_id = str(getattr(volume, "source_id", "") or "")
         session_cataloging = bool(
@@ -300,7 +343,10 @@ class CatalogScanWorkflow:
                 carving_profile = self.catalog_builder.carving_checkpoint_profile()
                 checkpoint_owner = self._raw_checkpoint_owner(volume)
                 checkpoint_identity = self._scan_checkpoint_identity(
-                    session_source, volume, evidence.ranges,
+                    session_source, volume,
+                    (((int(volume.partition_offset),
+                       int(volume.partition_offset) + int(volume.partition_size)),)
+                     if allocation_status == "unknown" else evidence.ranges),
                     evidence.truncated, carving_options, carving_profile,
                     bitmap_sha256=bitmap_sha256,
                 )
@@ -311,11 +357,20 @@ class CatalogScanWorkflow:
                     stop_reason = (raw_catalog_snapshot.content_carving_summary or {}).get(
                         "stopReason",
                     )
-                    if (stop_reason in {"scope_complete", "session_limit", "resource_limit"}
-                            or range_collection_byte_cap_stalled(raw_catalog_snapshot)):
+                    reuse_cached_page = (
+                        stop_reason in {"scope_complete", "session_limit", "resource_limit"}
+                        or range_collection_byte_cap_stalled(raw_catalog_snapshot)
+                    )
+                    if (reuse_cached_page
+                            and not (allocation_status == "unknown"
+                                     and stop_reason == "resource_limit")):
                         raw_catalog_snapshot = self._current_cached_snapshot(
                             raw_catalog_snapshot, source=source or session_source,
-                            volume=volume, ranges=evidence.ranges, carving_options=carving_options,
+                            volume=volume,
+                            ranges=(((int(volume.partition_offset),
+                                      int(volume.partition_offset) + int(volume.partition_size)),)
+                                    if allocation_status == "unknown" else evidence.ranges),
+                            carving_options=carving_options,
                             checkpoint_owner=checkpoint_owner, checkpoint_identity=checkpoint_identity,
                         )
                         if raw_catalog_snapshot is not None:
@@ -425,6 +480,9 @@ class CatalogScanWorkflow:
                         "carving_checkpoint": carving_checkpoint,
                         "carving_checkpoint_callback": carving_checkpoint_callback,
                         "phase_callback": phase_callback,
+                        "allocation_status": allocation_status,
+                        "reconstruction_ranges": reconstruction_ranges,
+                        "range_page_progress": unknown_page_progress or carving_range_progress,
                     }
                     if (getattr(carving_options, "enable_png_fragment_reconstruction", False)
                             or getattr(carving_options, "enable_jpeg_fragment_reconstruction", False)):
@@ -439,13 +497,12 @@ class CatalogScanWorkflow:
                             "raw_candidate_data": raw_candidate_data,
                             "raw_candidate_locations": raw_candidate_locations,
                             "defer_content_reference_commit": True,
-                        "png_recovery_progress": png_recovery_progress,
-                        "previous_raw_catalog_snapshot": raw_catalog_snapshot,
-                        "png_scope_identity": checkpoint_identity,
-                        "raw_range_progress": range_progress,
-                        "range_page_progress": carving_range_progress,
-                        "range_scope_key": range_scope_key,
-                        "range_start_index": range_start_index,
+                            "png_recovery_progress": png_recovery_progress,
+                            "previous_raw_catalog_snapshot": raw_catalog_snapshot,
+                            "png_scope_identity": checkpoint_identity,
+                            "raw_range_progress": range_progress,
+                            "range_scope_key": range_scope_key,
+                            "range_start_index": range_start_index,
                             "candidate_restore_budget_bytes": candidate_restore_budget_bytes,
                             "jpeg_operation_budget_usage": operation_budget_usage,
                         })
@@ -482,6 +539,10 @@ class CatalogScanWorkflow:
                         snapshot.content_carving_summary or {},
                         bitmap_sha256,
                         operation_budget_usage=operation_budget_usage,
+                        allocation_identity=(
+                            "unknown_allocation"
+                            if allocation_status == "unknown" else None
+                        ),
                     )
                     if persist_legacy_physical_checkpoint:
                         # Preserve the existing single-page physical resume contract.
@@ -722,7 +783,7 @@ class CatalogScanWorkflow:
 
     def _session_range_scope_key(
         self, source_id, volume, carving_options, *, source_size=None,
-        source_bytes_per_sector=None,
+        source_bytes_per_sector=None, authorize_unknown_allocation=False,
     ):
         """Bind in-session paging to source, volume geometry and recovery options."""
         source = None
@@ -754,6 +815,7 @@ class CatalogScanWorkflow:
             "jpegReconstruction": bool(getattr(
                 carving_options, "enable_jpeg_fragment_reconstruction", False,
             )),
+            "authorizeUnknownAllocation": bool(authorize_unknown_allocation),
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
@@ -768,8 +830,8 @@ class CatalogScanWorkflow:
 
     @staticmethod
     def _next_raw_range_progress(scope_key, previous, page, summary, bitmap_sha256,
-                                 *, operation_budget_usage=None):
-        if not scope_key or not bitmap_sha256 or not page:
+                                 *, operation_budget_usage=None, allocation_identity=None):
+        if not scope_key or not (bitmap_sha256 or allocation_identity) or not page:
             return None
         previous = previous or {}
         scanned_before = int(previous.get("totalScanBytes", 0))
@@ -795,8 +857,12 @@ class CatalogScanWorkflow:
                 + int(operation_budget_usage.get("restoreThisOperation", 0)),
             )
         stop_reason = str(summary.get("stopReason", ""))
+        page_scanned_total = max(
+            scanned_now,
+            int((summary.get("rangePage") or {}).get("cumulativeBytesScanned", 0)),
+        )
         page_complete = (
-            scanned_now >= int(summary.get("rangeBytesRetained", 0))
+            page_scanned_total >= int(summary.get("rangeBytesRetained", 0))
             and not summary.get("scanLimitReached", False)
             and not summary.get("candidateLimitReached", False)
             and not summary.get("fileCountLimitReached", False)
@@ -807,6 +873,8 @@ class CatalogScanWorkflow:
         )
         next_index = page.get("nextRangeIndex")
         pending_ranges = int(page.get("pendingRangeCount", 0))
+        if allocation_identity and not page_complete:
+            pending_ranges += 1
         if (page_complete and pending_ranges > 0 and next_index is not None
                 and not page.get("byteLimitReached", False)):
             cursor = int(next_index)
@@ -820,7 +888,9 @@ class CatalogScanWorkflow:
             ))
         return {
             "scopeKey": scope_key,
-            "bitmapSha256": str(bitmap_sha256),
+            **({"bitmapSha256": str(bitmap_sha256)} if bitmap_sha256 else {
+                "allocationIdentity": str(allocation_identity),
+            }),
             "nextRangeIndex": cursor,
             "totalScanBytes": scanned_before + scanned_now,
             "totalCandidateBytesRead": candidate_bytes_before + candidate_bytes_now,

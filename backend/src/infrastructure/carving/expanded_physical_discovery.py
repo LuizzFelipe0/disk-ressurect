@@ -67,6 +67,7 @@ class ExpandedDiscoveryResult:
     peak_candidate_buffer_bytes: int
     pending_range_bytes: int
     elapsed_seconds: float
+    scan_elapsed_seconds: float = 0.0
 
 
 class _DiscoveryStop(Exception):
@@ -114,17 +115,17 @@ class _BoundedReader:
         self.returned_bytes += len(data)
         if data:
             self._record_interval(offset, offset + len(data))
-        self._check()
+        self._check(check_time=False)
         if len(data) != size:
             raise _DiscoveryStop("read_error")
         return data
 
-    def _check(self):
+    def _check(self, *, check_time=True):
         if self.cancelled is not None and self.cancelled():
             raise _DiscoveryStop("cancelled")
         if self.identity_validator is not None and not self._identity_matches():
             raise _DiscoveryStop("source_identity_changed")
-        if self.clock() - self.start_time >= self.limits.time_seconds:
+        if check_time and self.clock() - self.start_time >= self.limits.time_seconds:
             raise _DiscoveryStop("time_budget")
 
     def _identity_matches(self) -> bool:
@@ -203,9 +204,10 @@ class ExpandedPhysicalDiscovery:
         plan, bitmap_status = self._plan_ranges(
             bitmap_bytes, bool(bitmap_valid), orphan_ranges or {},
         )
+        scan_started = self.clock()
         reader = _BoundedReader(
             self.source, self.source_identity, identity_validator, cancelled,
-            started, self.limits, self.clock,
+            scan_started, self.limits, self.clock,
         )
         tiers = {}
         candidates = {}
@@ -267,9 +269,20 @@ class ExpandedPhysicalDiscovery:
                     self.limits.candidate_count,
                 ),
             )
+            scan_progress = [0]
+
+            def track_scan_progress(completed, _total):
+                scan_progress[0] = max(scan_progress[0], int(completed))
+
             try:
-                result = carver.scan(ranges)
+                result = carver.scan(ranges, progress_callback=track_scan_progress)
             except _DiscoveryStop as exc:
+                tier["scannedBytes"] = scan_progress[0]
+                bytes_scanned += scan_progress[0]
+                tier["pendingBytes"] = (
+                    item["pendingBytes"]
+                    + max(0, eligible_bytes - scan_progress[0])
+                )
                 tier["stopReason"] = exc.reason
                 stop_reason = exc.reason
                 if exc.reason == "source_identity_changed":
@@ -280,6 +293,12 @@ class ExpandedPhysicalDiscovery:
                         )
                 break
             except OSError:
+                tier["scannedBytes"] = scan_progress[0]
+                bytes_scanned += scan_progress[0]
+                tier["pendingBytes"] = (
+                    item["pendingBytes"]
+                    + max(0, eligible_bytes - scan_progress[0])
+                )
                 tier["stopReason"] = "read_error"
                 stop_reason = "read_error"
                 break
@@ -303,7 +322,7 @@ class ExpandedPhysicalDiscovery:
                 peak_candidate_buffer_bytes,
                 sum(len(candidate.data) for candidate in result.files),
             )
-            if self.clock() - started >= self.limits.time_seconds:
+            if self.clock() - scan_started >= self.limits.time_seconds:
                 tier["stopReason"] = "time_budget"
                 tier["pendingBytes"] = item["pendingBytes"] + pending_for_tier
                 stop_reason = "time_budget"
@@ -390,6 +409,7 @@ class ExpandedPhysicalDiscovery:
             peak_candidate_buffer_bytes=peak_candidate_buffer_bytes,
             pending_range_bytes=pending_range_bytes,
             elapsed_seconds=max(0.0, self.clock() - started),
+            scan_elapsed_seconds=max(0.0, self.clock() - scan_started),
         )
 
     def _plan_ranges(self, bitmap_bytes: bytes | None, bitmap_valid: bool,
@@ -547,4 +567,5 @@ class ExpandedPhysicalDiscovery:
             peak_candidate_buffer_bytes=0,
             pending_range_bytes=pending_bytes,
             elapsed_seconds=0.0,
+            scan_elapsed_seconds=0.0,
         )
